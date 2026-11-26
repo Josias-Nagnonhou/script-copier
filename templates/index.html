@@ -2466,6 +2466,34 @@ function fWatch(id){
   tick();fTimer=setInterval(tick,2500);
 }
 try{const j=localStorage.getItem('fileJob');if(j)fWatch(j)}catch(e){}
+/* ---------- envoi de gros fichiers par morceaux (reprend tout seul si la connexion coupe) ---------- */
+async function chunkUpload(file,onProg){
+  const CH=4*1024*1024,wait=ms=>new Promise(r=>setTimeout(r,ms));
+  const stop=m=>{const e=new Error(m);e.final=true;return e};   // vraie erreur : on n'insiste pas
+  let uid=null,got=0,fails=0;
+  for(let a=0;a<6&&!uid;a++){
+    try{const r=await fetch('/api/upload/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:file.name,size:file.size})});
+      let d={};try{d=await r.json()}catch(_){}
+      if(!r.ok){if(r.status<500)throw stop(d.error||'Envoi refusé');throw new Error('serveur')}uid=d.uid}
+    catch(e){if(e.final)throw e;onProg(0,file.size,true);await wait(4000*(a+1))}
+  }
+  if(!uid)throw new Error('Le serveur ne répond pas. Vérifie ta connexion et réessaie.');
+  while(got<file.size){
+    try{
+      const r=await fetch(`/api/upload/${uid}/part?off=${got}`,{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:file.slice(got,Math.min(file.size,got+CH))});
+      let d={};try{d=await r.json()}catch(_){}
+      if(r.status===404||r.status===400||r.status===401)throw stop(d.error||'Envoi refusé');
+      if(!r.ok&&r.status!==409)throw new Error('serveur');
+      got=d.got;fails=0;onProg(got,file.size,false);
+    }catch(e){
+      if(e.final)throw e;
+      if(++fails>30)throw stop('La connexion coupe trop souvent. Réessaie avec une meilleure connexion (Wi-Fi).');
+      onProg(got,file.size,true);await wait(Math.min(15000,1500*fails));
+      try{const d=await (await fetch('/api/upload/'+uid)).json();if(typeof d.got==='number')got=d.got}catch(_){}
+    }
+  }
+  return uid;
+}
 /* ---------- nettoyage audio ---------- */
 let nFileObj=null,nTimer=null,nBusy=false,nStrV='100';
 document.querySelectorAll('#nStr button').forEach(b=>b.onclick=()=>{nStrV=b.dataset.v;document.querySelectorAll('#nStr button').forEach(x=>x.classList.toggle('on',x===b))});
@@ -2488,16 +2516,20 @@ $('#nGo').onclick=()=>{
   if(!nFileObj&&!url){nErr('Choisis un fichier audio ou vidéo, ou colle un lien.');return}
   if(nFileObj&&nFileObj.size>2*1024**3){nErr('Fichier trop lourd (2 Go maximum). Envoie plutôt l\'audio seul (MP3/M4A).');return}
   nSetBusy(true);nActs('',[]);$('#nPlay').hidden=true;$('#nPlay').removeAttribute('src');
-  const fd=new FormData();if(nFileObj)fd.append('file',nFileObj);else fd.append('url',url);
-  fd.append('strength',nStrV);fd.append('video',$('#nVid').checked?'1':'0');
-  const x=new XMLHttpRequest();x.open('POST','/api/clean');
-  x.upload.onprogress=e=>{if(e.lengthComputable&&nFileObj){const p=e.loaded/e.total*100;nProgress(p*0.02,true);$('#nState').textContent=`Envoi du fichier · ${Math.round(p)} % (${fmtSize(e.loaded)} / ${fmtSize(e.total)})`}};
-  x.onload=()=>{let d={};try{d=JSON.parse(x.responseText)}catch(e){}
-    if(x.status!==200){nErr(d.error||'Envoi impossible ('+x.status+').');return}
-    try{localStorage.setItem('cleanJob',d.job_id)}catch(e){}
-    nWatch(d.job_id)};
-  x.onerror=()=>nErr('Connexion coupée pendant l\'envoi. Vérifie ta connexion et réessaie.');
-  x.send(fd);
+  const send=upId=>{
+    const fd=new FormData();if(upId)fd.append('upload_id',upId);else fd.append('url',url);
+    fd.append('strength',nStrV);fd.append('video',$('#nVid').checked?'1':'0');
+    $('#nState').textContent='Démarrage du nettoyage…';
+    fetch('/api/clean',{method:'POST',body:fd}).then(async r=>{let d={};try{d=await r.json()}catch(e){}
+      if(!r.ok){nErr(d.error||'Le serveur a refusé ('+r.status+'). Réessaie.');return}
+      try{localStorage.setItem('cleanJob',d.job_id)}catch(e){}
+      nWatch(d.job_id)}).catch(()=>nErr('Connexion coupée. Vérifie ta connexion et réessaie.'));
+  };
+  if(!nFileObj){send(null);return}
+  $('#nState').textContent='Réveil du serveur et début de l\'envoi…';
+  chunkUpload(nFileObj,(got,tot,retry)=>{const p=got/tot*100;nProgress(p*0.02,true);
+      $('#nState').textContent=retry?`Connexion instable : nouvelle tentative… (${Math.round(p)} % déjà envoyés)`:`Envoi du fichier · ${Math.round(p)} % (${fmtSize(got)} / ${fmtSize(tot)})`})
+    .then(send).catch(e=>nErr(e.message));
 };
 function nWatch(id){
   clearInterval(nTimer);nSetBusy(true);

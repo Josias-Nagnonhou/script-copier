@@ -4661,6 +4661,84 @@ def run_clean_job(job, src):
         job["finished"] = time.time()
 
 
+# ---------------------------------------------------------------- envoi de gros fichiers par morceaux
+# Une connexion mobile qui coupe une seconde ne fait plus échouer tout l'envoi : chaque morceau de 4 Mo
+# est renvoyé tout seul, et l'envoi reprend là où il s'était arrêté.
+UPLOADS = {}
+
+
+@app.post("/api/upload/start")
+def upload_start():
+    if not authed():
+        return jsonify(error="Non connecté"), 401
+    d = request.get_json(force=True, silent=True) or {}
+    name = os.path.basename(str(d.get("name") or "fichier"))[:150]
+    try:
+        size = int(d.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if size <= 0 or size > 2 * 1024 ** 3:
+        return jsonify(error="Fichier vide ou trop lourd (2 Go maximum)."), 400
+    for k, u in list(UPLOADS.items()):  # envois abandonnés depuis plus de 6 h
+        if time.time() - u["t"] > 6 * 3600:
+            shutil.rmtree(os.path.dirname(u["path"]), ignore_errors=True)
+            UPLOADS.pop(k, None)
+    uid = uuid.uuid4().hex[:16]
+    d0 = os.path.join(BASE, "up_" + uid)
+    os.makedirs(d0, exist_ok=True)
+    path = os.path.join(d0, "f" + (os.path.splitext(name)[1][:10].lower() or ".bin"))
+    open(path, "wb").close()
+    UPLOADS[uid] = {"path": path, "name": name, "size": size, "t": time.time(), "lock": threading.Lock()}
+    return jsonify(uid=uid, got=0)
+
+
+@app.get("/api/upload/<uid>")
+def upload_state(uid):
+    if not authed():
+        return jsonify(error="Non connecté"), 401
+    u = UPLOADS.get(uid)
+    if not u:
+        return jsonify(error="Envoi introuvable (le serveur a redémarré). Relance l'envoi."), 404
+    return jsonify(got=os.path.getsize(u["path"]), size=u["size"])
+
+
+@app.post("/api/upload/<uid>/part")
+def upload_part(uid):
+    if not authed():
+        return jsonify(error="Non connecté"), 401
+    u = UPLOADS.get(uid)
+    if not u:
+        return jsonify(error="Envoi introuvable (le serveur a redémarré). Relance l'envoi."), 404
+    try:
+        off = int(request.args.get("off") or 0)
+    except ValueError:
+        return jsonify(error="Morceau invalide."), 400
+    data = request.get_data(cache=False)
+    with u["lock"]:
+        cur = os.path.getsize(u["path"])
+        if off > cur:
+            return jsonify(error="trou", got=cur), 409
+        if off + len(data) > u["size"]:
+            return jsonify(error="Morceau trop long."), 400
+        with open(u["path"], "r+b") as f:
+            f.seek(off)
+            f.write(data)
+        u["t"] = time.time()
+        got = os.path.getsize(u["path"])
+    return jsonify(got=got, done=got >= u["size"])
+
+
+def take_upload(uid, dest_dir, base="src"):
+    """Fichier complet envoyé par morceaux → déplacé dans le dossier de la tâche. Renvoie (chemin, nom)."""
+    u = UPLOADS.pop(uid or "", None)
+    if not u or os.path.getsize(u["path"]) < u["size"]:
+        return None, None
+    dst = os.path.join(dest_dir, base + os.path.splitext(u["path"])[1])
+    shutil.move(u["path"], dst)
+    shutil.rmtree(os.path.dirname(u["path"]), ignore_errors=True)
+    return dst, os.path.splitext(u["name"])[0][:120]
+
+
 @app.post("/api/clean")
 def start_clean():
     if not authed():
@@ -4676,7 +4754,12 @@ def start_clean():
     f = request.files.get("file")
     url = (request.form.get("url") or "").strip()
     src = None
-    if f and f.filename:
+    if request.form.get("upload_id"):
+        src, name = take_upload(request.form.get("upload_id"), d)
+        if not src:
+            shutil.rmtree(d, ignore_errors=True)
+            return jsonify(error="Le fichier n'est pas arrivé en entier. Relance l'envoi."), 400
+    elif f and f.filename:
         ext = os.path.splitext(f.filename)[1][:10].lower() or ".bin"
         src = os.path.join(d, "src" + ext)
         f.save(src)
@@ -4686,6 +4769,7 @@ def start_clean():
     else:
         shutil.rmtree(d, ignore_errors=True)
         return jsonify(error="Choisis un fichier audio ou vidéo, ou colle un lien."), 400
+    print(f"[nettoyage {jid}] demande reçue : {name[:80]}", flush=True)
     try:
         strength = max(10, min(100, int(request.form.get("strength") or 100)))
     except ValueError:

@@ -128,7 +128,49 @@ def _boot():
         print(f"Historique : reprise impossible ({str(e)[:150]})", flush=True)
 
 
+def yt_selftest():
+    """Diagnostic au démarrage : YouTube donne-t-il encore le son et les sous-titres à ce serveur ?"""
+    time.sleep(20)
+    import shutil as _sh
+
+    class L:
+        msgs = []
+
+        def debug(self, m):
+            if any(w in m.lower() for w in ("challenge", "deno", "ejs", "po token", "jsc", "runtime")):
+                self.msgs.append(m)
+
+        def info(self, m):
+            pass
+
+        def warning(self, m):
+            self.msgs.append(m)
+
+        def error(self, m):
+            self.msgs.append(m)
+    for cookies in (True, False):
+        lg = L()
+        o = {"quiet": True, "skip_download": True, "ignore_no_formats_error": True, "logger": lg, "verbose": True}
+        if cookies and COOKIES.get("YT_COOKIES"):
+            o["cookiefile"] = COOKIES["YT_COOKIES"]
+        elif cookies:
+            continue
+        try:
+            with _YDL(o) as y:
+                info = y.extract_info("https://www.youtube.com/watch?v=jNQXAC9IVRw", download=False)
+            fm = info.get("formats") or []
+            aud = [f for f in fm if f.get("acodec") not in (None, "none")]
+            print(f"Test YouTube ({'avec' if cookies else 'sans'} cookies) : {len(fm)} formats, {len(aud)} audio, "
+                  f"sous-titres auto {len(info.get('automatic_captions') or {})} | deno={_sh.which('deno')} | "
+                  f"yt-dlp {yt_dlp.version.__version__}", flush=True)
+        except Exception as e:
+            print(f"Test YouTube ({'avec' if cookies else 'sans'} cookies) : échec {str(e)[:200]}", flush=True)
+        for m in lg.msgs[:8]:
+            print("   yt-dlp » " + re.sub(r"\s+", " ", m)[:260], flush=True)
+
+
 threading.Thread(target=_boot, daemon=True).start()
+threading.Thread(target=yt_selftest, daemon=True).start()
 print("Clé Groq :", "trouvée" if GROQ_KEY else "ABSENTE", "| variables :",
       sorted(k for k in os.environ if not k.upper().startswith(("RENDER", "PYTHON", "PATH", "HOME", "LANG", "GPG", "HOSTNAME", "KUBERNETES"))), flush=True)
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "whisper-large-v3-turbo")

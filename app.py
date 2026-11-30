@@ -237,9 +237,55 @@ LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------- helpers
+_YDL = yt_dlp.YoutubeDL
+YT_RETRY_RX = re.compile(r"requested format is not available|no video formats|po token|sign in to confirm|"
+                         r"not a bot|http error 403|unable to download video data|precondition", re.I)
+
+
+class KopiYDL(_YDL):
+    """YouTube change souvent ce qu'il accepte : si un téléchargement échoue, on réessaie automatiquement
+    avec d'autres « lecteurs » YouTube (TV, mobile, intégré…), avec puis sans les cookies."""
+
+    def extract_info(self, url, download=True, *a, **k):
+        try:
+            return super().extract_info(url, download, *a, **k)
+        except Exception as e:
+            if self.params.get("_kopi_retry") or not re.search(r"youtu\.?be", str(url)) \
+                    or not YT_RETRY_RX.search(str(e)):
+                raise
+            first = e
+        base = {k2: v for k2, v in self.params.items() if k2 not in ("extractor_args",)}
+        base["_kopi_retry"] = True
+        tries = [({"player_client": ["default", "web_safari", "mweb"]}, True),
+                 ({"player_client": ["tv", "tv_simply", "web_embedded"]}, True),
+                 ({"player_client": ["android_vr", "tv_simply", "web_embedded"]}, False),
+                 ({"player_client": ["default"]}, False)]
+        for n, (ea, keep_cookies) in enumerate(tries, 1):
+            o = dict(base, extractor_args={"youtube": {k2: v for k2, v in ea.items()}})
+            if not keep_cookies:
+                o.pop("cookiefile", None)
+            if not download:
+                o["ignore_no_formats_error"] = True
+            try:
+                with _YDL(o) as y:
+                    r = _YDL.extract_info(y, url, download, *a, **k)
+                print(f"YouTube : réussi avec le lecteur de secours {n} ({'+'.join(ea['player_client'])})", flush=True)
+                return r
+            except Exception as e2:
+                if not YT_RETRY_RX.search(str(e2)):
+                    raise
+        raise first
+
+
+yt_dlp.YoutubeDL = KopiYDL
+
+
 def ydl_opts(platform, **extra):
     o = {"quiet": True, "no_warnings": True, "noprogress": True,
          "socket_timeout": 30, "retries": 3}
+    if extra.get("skip_download") and "format" not in extra:
+        # on veut juste les infos (titre, sous-titres) : pas d'erreur si YouTube ne donne aucun format vidéo
+        o["ignore_no_formats_error"] = True
     ck = COOKIES.get({"youtube": "YT_COOKIES", "tiktok": "TT_COOKIES", "facebook": "FB_COOKIES",
                       "instagram": "IG_COOKIES"}.get(platform, ""))
     if ck:

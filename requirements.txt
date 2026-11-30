@@ -11,3 +11,4 @@ reportlab>=4.0
 pypdf>=4
 pypdfium2>=4
 edge-tts>=6.1
+PySocks>=1.7

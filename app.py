@@ -128,9 +128,60 @@ def _boot():
         print(f"Historique : reprise impossible ({str(e)[:150]})", flush=True)
 
 
+WARP = {"proxy": "", "status": "off", "ready": threading.Event()}
+
+
+def start_warp():
+    """Tunnel Cloudflare WARP gratuit (wgcf + wireproxy) → proxy SOCKS local réservé à YouTube.
+    Si quoi que ce soit échoue, Kopi continue en direct, comme avant."""
+    try:
+        if not (shutil.which("wgcf") and shutil.which("wireproxy")):
+            WARP["status"] = "absent"
+            return
+        d = os.path.join(tempfile.gettempdir(), "warp")
+        os.makedirs(d, exist_ok=True)
+        for attempt in range(3):
+            if not os.path.exists(os.path.join(d, "wgcf-account.toml")):
+                subprocess.run(["wgcf", "register", "--accept-tos"], cwd=d, capture_output=True, timeout=90)
+            r = subprocess.run(["wgcf", "generate"], cwd=d, capture_output=True, text=True, timeout=90)
+            if os.path.exists(os.path.join(d, "wgcf-profile.conf")):
+                break
+            print(f"WARP : inscription impossible (essai {attempt + 1}) {(r.stderr or '')[-160:]}", flush=True)
+            for f in glob.glob(os.path.join(d, "wgcf-*")):
+                os.remove(f)
+            time.sleep(10)
+        else:
+            WARP["status"] = "erreur"
+            return
+        conf = os.path.join(d, "wireproxy.conf")
+        with open(conf, "w") as f:
+            f.write(f"WGConfig = {os.path.join(d, 'wgcf-profile.conf')}\n\n[Socks5]\nBindAddress = 127.0.0.1:40000\n")
+        subprocess.Popen(["wireproxy", "-c", conf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        px = "socks5://127.0.0.1:40000"
+        for _ in range(10):
+            time.sleep(3)
+            try:
+                t = requests.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=15,
+                                 proxies={"https": "socks5h://127.0.0.1:40000"}).text
+                if "warp=on" in t or "warp=plus" in t:
+                    WARP.update(proxy=px, status="on")
+                    print("WARP : tunnel actif ✓ (YouTube passe par Cloudflare)", flush=True)
+                    return
+            except Exception:
+                pass
+        WARP["status"] = "erreur"
+        print("WARP : le tunnel ne répond pas → YouTube en direct", flush=True)
+    except Exception as e:
+        WARP["status"] = "erreur"
+        print(f"WARP : impossible ({str(e)[:150]})", flush=True)
+    finally:
+        WARP["ready"].set()
+
+
 def yt_selftest():
     """Diagnostic au démarrage : YouTube donne-t-il encore le son et les sous-titres à ce serveur ?"""
-    time.sleep(20)
+    WARP["ready"].wait(180)
+    time.sleep(3)
     import shutil as _sh
 
     class L:
@@ -151,6 +202,8 @@ def yt_selftest():
     for cookies in (True, False):
         lg = L()
         o = {"quiet": True, "skip_download": True, "ignore_no_formats_error": True, "logger": lg, "verbose": True}
+        if WARP["proxy"]:
+            o["proxy"] = WARP["proxy"]
         if cookies and COOKIES.get("YT_COOKIES"):
             o["cookiefile"] = COOKIES["YT_COOKIES"]
         elif cookies:
@@ -170,6 +223,7 @@ def yt_selftest():
 
 
 threading.Thread(target=_boot, daemon=True).start()
+threading.Thread(target=start_warp, daemon=True).start()
 threading.Thread(target=yt_selftest, daemon=True).start()
 print("Clé Groq :", "trouvée" if GROQ_KEY else "ABSENTE", "| variables :",
       sorted(k for k in os.environ if not k.upper().startswith(("RENDER", "PYTHON", "PATH", "HOME", "LANG", "GPG", "HOSTNAME", "KUBERNETES"))), flush=True)
@@ -281,7 +335,7 @@ LOCK = threading.Lock()
 # ---------------------------------------------------------------- helpers
 _YDL = yt_dlp.YoutubeDL
 YT_RETRY_RX = re.compile(r"requested format is not available|no video formats|po token|sign in to confirm|"
-                         r"not a bot|http error 403|unable to download video data|precondition", re.I)
+                         r"not a bot|http error 403|unable to download video data|precondition|socks|proxy|timed out", re.I)
 
 
 class KopiYDL(_YDL):
@@ -298,6 +352,8 @@ class KopiYDL(_YDL):
             first = e
         base = {k2: v for k2, v in self.params.items() if k2 not in ("extractor_args",)}
         base["_kopi_retry"] = True
+        if WARP["proxy"] and not base.get("proxy"):
+            base["proxy"] = WARP["proxy"]  # lien YouTube passé hors de ydl_opts : on prend aussi le tunnel
         tries = [({"player_client": ["default", "web_safari", "mweb"]}, True),
                  ({"player_client": ["tv", "tv_simply", "web_embedded"]}, True),
                  ({"player_client": ["android_vr", "tv_simply", "web_embedded"]}, False),
@@ -332,6 +388,8 @@ def ydl_opts(platform, **extra):
                       "instagram": "IG_COOKIES"}.get(platform, ""))
     if ck:
         o["cookiefile"] = ck
+    if platform == "youtube" and WARP["proxy"]:
+        o["proxy"] = WARP["proxy"]
     o.update(extra)
     return o
 

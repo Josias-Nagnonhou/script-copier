@@ -8,6 +8,11 @@ COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 RUN python -c "import urllib.request as u; u.urlretrieve('https://github.com/Rikorose/DeepFilterNet/releases/download/v0.5.6/deep-filter-0.5.6-x86_64-unknown-linux-musl', '/usr/local/bin/deep-filter')" \
     && chmod 755 /usr/local/bin/deep-filter && /usr/local/bin/deep-filter --version
 
+# Cloudflare WARP (gratuit) : YouTube bloque l'adresse du serveur Render, on passe par WARP pour YouTube
+RUN python -c "import urllib.request as u; u.urlretrieve('https://github.com/ViRb3/wgcf/releases/download/v2.2.30/wgcf_2.2.30_linux_amd64', '/usr/local/bin/wgcf'); u.urlretrieve('https://github.com/whyvl/wireproxy/releases/download/v1.1.2/wireproxy_linux_amd64.tar.gz', '/tmp/wp.tgz')" \
+    && tar xzf /tmp/wp.tgz -C /usr/local/bin wireproxy && rm /tmp/wp.tgz && chmod 755 /usr/local/bin/wgcf /usr/local/bin/wireproxy \
+    && wireproxy -v
+
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -U -r requirements.txt

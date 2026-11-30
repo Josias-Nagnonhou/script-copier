@@ -23,5 +23,5 @@ RUN pip install --no-cache-dir --no-deps mediapipe==0.10.32 && pip install --no-
 ENV THUMB_SEG_MODEL=/opt/models/selfie_multiclass_256x256.tflite
 COPY . .
 
-ENV PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2
+ENV PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2 DENO_V8_FLAGS=--max-old-space-size=160
 CMD gunicorn -w 1 --threads 4 --timeout 120 -b 0.0.0.0:${PORT:-10000} app:app

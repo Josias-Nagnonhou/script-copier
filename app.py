@@ -199,7 +199,7 @@ def yt_selftest():
 
         def error(self, m):
             self.msgs.append(m)
-    for cookies in (True, False):
+    for cookies in ((True,) if COOKIES.get("YT_COOKIES") else (False,)):
         lg = L()
         o = {"quiet": True, "skip_download": True, "ignore_no_formats_error": True, "logger": lg, "verbose": True}
         if WARP["proxy"]:
@@ -209,7 +209,7 @@ def yt_selftest():
         elif cookies:
             continue
         try:
-            with _YDL(o) as y:
+            with YT_SEM, _YDL(o) as y:
                 info = y.extract_info("https://www.youtube.com/watch?v=jNQXAC9IVRw", download=False)
             fm = info.get("formats") or []
             aud = [f for f in fm if f.get("acodec") not in (None, "none")]
@@ -338,11 +338,20 @@ YT_RETRY_RX = re.compile(r"requested format is not available|no video formats|po
                          r"not a bot|http error 403|unable to download video data|precondition|socks|proxy|timed out", re.I)
 
 
+YT_SEM = threading.BoundedSemaphore(1)   # 512 Mo : une seule lecture YouTube à la fois (le moteur JS est gourmand)
+
+
 class KopiYDL(_YDL):
     """YouTube change souvent ce qu'il accepte : si un téléchargement échoue, on réessaie automatiquement
     avec d'autres « lecteurs » YouTube (TV, mobile, intégré…), avec puis sans les cookies."""
 
     def extract_info(self, url, download=True, *a, **k):
+        if re.search(r"youtu\.?be", str(url)) and not self.params.get("extract_flat") and not self.params.get("_kopi_retry"):
+            with YT_SEM:
+                return self._kopi_extract(url, download, *a, **k)
+        return self._kopi_extract(url, download, *a, **k)
+
+    def _kopi_extract(self, url, download=True, *a, **k):
         try:
             return super().extract_info(url, download, *a, **k)
         except Exception as e:

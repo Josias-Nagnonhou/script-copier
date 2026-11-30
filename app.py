@@ -515,12 +515,16 @@ def pick_caption(info, lang):
     auto = info.get("automatic_captions") or {}
     subs = {k: v for k, v in subs.items() if k != "live_chat"}
     orig_lang = (info.get("language") or "").split("-")[0]
+    if not orig_lang:  # la piste auto « -orig » dit la vraie langue parlée dans la vidéo
+        o = next((k for k in auto if k.endswith("-orig")), "")
+        orig_lang = o[:-5].split("-")[0] if o else ""
+    want = lang or orig_lang
     order = []
-    if lang:
-        order += [k for k in subs if k.split("-")[0] == lang]
-    if orig_lang:
-        order += [k for k in subs if k.split("-")[0] == orig_lang]
-    order += list(subs.keys())
+    if want:
+        # seulement les sous-titres dans la langue parlée : jamais une traduction ajoutée par le créateur
+        order += [k for k in subs if k.split("-")[0] == want]
+    else:
+        order += list(subs.keys())
     for k in order:
         r = best_fmt(subs[k])
         if r:

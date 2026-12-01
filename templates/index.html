@@ -1183,6 +1183,7 @@ dt{color:var(--muted);font-weight:700}dd{margin:0}
       <div class="seg" id="plat">
         <button data-p="tiktok" class="on">TikTok</button>
         <button data-p="youtube">YouTube</button>
+        <button data-p="instagram">Instagram</button>
       </div>
       <label for="source">Nom du compte ou lien</label>
       <input id="source" placeholder="@nomducompte ou https://www.tiktok.com/@..." autocomplete="off">
@@ -1206,6 +1207,7 @@ dt{color:var(--muted);font-weight:700}dd{margin:0}
       </div>
       <button class="go" id="go">Copier les scripts →</button>
       <p class="hint">Marche aussi avec une playlist YouTube ou une seule vidéo.</p>
+      <p class="hint" id="igHint" hidden><b>Instagram</b> : colle le lien d'un compte pour avoir les scripts de tous ses reels, ou le lien d'un seul reel. Pour lire un compte en entier, Instagram demande d'être connecté : connecte-le une fois dans l'onglet <b>Stories</b> (compte secondaire conseillé).</p>
     </section>
 
     <aside class="tile stat">
@@ -1250,7 +1252,8 @@ $('#theme').onclick=()=>{const dark=root.dataset.theme==='dark'||(!root.dataset.
 document.querySelectorAll('#plat button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#plat button').forEach(x=>x.classList.remove('on'));b.classList.add('on');platform=b.dataset.p;
   $('#tabBox').hidden=platform!=='youtube';
-  $('#source').placeholder=platform==='tiktok'?'@nomducompte ou https://www.tiktok.com/@...':'@nomdelachaine ou https://www.youtube.com/@...';
+  $('#source').placeholder=platform==='tiktok'?'@nomducompte ou https://www.tiktok.com/@...':platform==='instagram'?'@nomducompte, lien du compte ou lien d\'un reel':'@nomdelachaine ou https://www.youtube.com/@...';
+  $('#igHint').hidden=platform!=='instagram';
 });
 const ytLabels={ok:'YouTube connecté',expired:'YouTube expiré',absent:'Connecter YouTube'};
 function ytState(s){$('#ytBtn').classList.toggle('off',s!=='ok');$('#ytLabel').textContent=ytLabels[s]||ytLabels.absent}
@@ -2563,6 +2566,9 @@ function setActs(on){['#dl','#copy'].forEach(s=>$(s).setAttribute('aria-disabled
 $('#go').onclick=async()=>{
   if($('#go').classList.contains('busy'))return;
   const source=$('#source').value.trim();if(!source){$('#source').focus();return}
+  // le lien collé décide de la plateforme (pas besoin de changer le bouton à la main)
+  const auto=/instagram\.com|instagr\.am/i.test(source)?'instagram':/tiktok\.com/i.test(source)?'tiktok':/youtu\.?be/i.test(source)?'youtube':'';
+  if(auto&&auto!==platform){const b=document.querySelector(`#plat button[data-p="${auto}"]`);if(b)b.click()}
   let limit=0;
   if(!$('#limit').classList.contains('all')){
     limit=parseInt($('#limit').value,10);

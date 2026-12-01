@@ -415,6 +415,10 @@ def normalize_source(platform, raw, yt_tab):
         if raw.startswith("http"):
             return raw
         return "https://www.tiktok.com/@" + raw.lstrip("@").strip()
+    if platform == "instagram":
+        if raw.startswith("http"):
+            return re.sub(r"^https?://(?:m\.)?instagram\.com", "https://www.instagram.com", raw.split("?")[0])
+        return "https://www.instagram.com/" + raw.lstrip("@").strip().strip("/") + "/"
     # youtube
     tab = "shorts" if yt_tab == "shorts" else "videos"
     if not raw.startswith("http"):
@@ -448,6 +452,13 @@ def entry_url(e, platform):
 
 
 def list_videos(platform, url, limit, sort):
+    if platform == "instagram":
+        user = SOCIAL.ig_username(url)
+        if user:  # un compte entier
+            return SOCIAL.ig_profile_videos(user, limit, sort, COOKIES.get("IG_COOKIES"),
+                                            log=lambda m: print(m, flush=True))
+        if not re.search(r"instagram\.com/(?:[^/]+/)?(?:p|reels?|tv|stories)/", url):
+            raise RuntimeError("Colle le lien d'un compte Instagram (instagram.com/nom) ou d'un reel.")
     opts = ydl_opts(platform, extract_flat="in_playlist", skip_download=True, ignoreerrors=True)
     if sort == "recent" and limit:
         opts["playlistend"] = limit
@@ -633,6 +644,12 @@ def process_item(job, item):
         if job["platform"] == "youtube" and is_bot_block(msg):
             msg = bot_message()
             job["blocked"] = job.get("blocked", 0) + 1
+            job["block_msg"] = msg
+        elif job["platform"] == "instagram" and re.search(r"login|log in|rate.?limit|not available|cookies|401|403",
+                                                          msg, re.I):
+            msg = ("Instagram demande d'être connecté : connecte Instagram dans l'onglet Stories (une seule fois)."
+                   if IG["status"] != "ok" else "Instagram refuse cette vidéo (privée ou limite atteinte).")
+            job["blocked"] = job.get("blocked", 0) + (1 if IG["status"] != "ok" else 0)
             job["block_msg"] = msg
         item["status"], item["msg"] = "error", msg[:200]
     finally:
@@ -822,7 +839,7 @@ def start():
         return jsonify(error="Non connecté"), 401
     cleanup()
     d = request.get_json(force=True)
-    platform = "tiktok" if d.get("platform") == "tiktok" else "youtube"
+    platform = d.get("platform") if d.get("platform") in ("tiktok", "instagram") else "youtube"
     raw = (d.get("source") or "").strip()
     if not raw:
         return jsonify(error="Indique un compte ou un lien."), 400

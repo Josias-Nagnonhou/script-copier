@@ -135,3 +135,155 @@ def snap_extract(url):
         raise RuntimeError("Kopi ne trouve aucune vidéo sur ce lien Snapchat. Vérifie que la story ou le "
                            "Spotlight est public.")
     return title, items
+
+
+# ------------------------------------------------------------------ Instagram : toutes les vidéos d'un compte
+IG_APP_ID = "936619743392459"
+
+
+def ig_username(url):
+    """@nom, nom ou lien de profil → nom d'utilisateur (None si le lien n'est pas un profil)."""
+    u = (url or "").strip()
+    if not u.startswith("http"):
+        return u.lstrip("@").strip().strip("/") or None
+    m = re.match(r"https?://(?:www\.|m\.)?instagram\.com/([A-Za-z0-9._]{1,40})/?(?:reels/?|tagged/?)?(?:[?#].*)?$", u)
+    if m and m.group(1).lower() not in ("p", "reel", "reels", "tv", "stories", "explore", "accounts"):
+        return m.group(1)
+    return None
+
+
+def _ig_session(cookiefile):
+    import http.cookiejar
+    s = requests.Session()
+    s.headers.update({"User-Agent": UA, "X-IG-App-ID": IG_APP_ID, "X-Requested-With": "XMLHttpRequest",
+                      "Accept": "*/*", "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8"})
+    if cookiefile:
+        cj = http.cookiejar.MozillaCookieJar(cookiefile)
+        try:
+            cj.load(ignore_discard=True, ignore_expires=True)
+            s.cookies = cj
+            tok = next((c.value for c in cj if c.name == "csrftoken"), "")
+            if tok:
+                s.headers["X-CSRFToken"] = tok
+        except Exception:
+            pass
+    return s
+
+
+def _ig_get(s, method, url, log=print, **kw):
+    for attempt in range(4):
+        r = s.request(method, url, timeout=30, **kw)
+        if r.status_code == 429 or (r.status_code == 401 and "wait a few minutes" in r.text.lower()):
+            log(f"Instagram demande de ralentir : pause {30 * (attempt + 1)} s")
+            import time as _t
+            _t.sleep(30 * (attempt + 1))
+            continue
+        return r
+    return r
+
+
+def _ig_media(m):
+    """Une publication Instagram → vidéo à transcrire (ou None si ce n'est pas une vidéo)."""
+    if not isinstance(m, dict):
+        return None
+    if m.get("media_type") != 2 and not m.get("video_versions") and not m.get("is_video"):
+        return None
+    code = m.get("code") or m.get("shortcode")
+    if not code:
+        return None
+    cap = m.get("caption") or {}
+    text = cap.get("text") if isinstance(cap, dict) else ""
+    if not text:  # format « graphql » de la page profil
+        edges = ((m.get("edge_media_to_caption") or {}).get("edges") or [])
+        text = edges[0]["node"].get("text", "") if edges else ""
+    return {"url": f"https://www.instagram.com/reel/{code}/", "title": (text or "").strip()[:300],
+            "views": m.get("play_count") or m.get("view_count") or m.get("video_view_count") or 0,
+            "duration": m.get("video_duration")}
+
+
+def ig_profile_videos(user, limit=0, sort="recent", cookiefile=None, log=print):
+    """→ (nom du compte, [vidéos]) ; les reels du compte, des plus récents aux plus anciens."""
+    import time as _t
+    s = _ig_session(cookiefile)
+    s.headers["Referer"] = f"https://www.instagram.com/{user}/"
+    r = _ig_get(s, "GET", "https://www.instagram.com/api/v1/users/web_profile_info/", log,
+                params={"username": user})
+    if r.status_code == 404:
+        raise RuntimeError(f"Le compte Instagram « {user} » n'existe pas.")
+    try:
+        u = r.json()["data"]["user"]
+    except Exception:
+        raise RuntimeError("Instagram demande d'être connecté pour lire ce compte. Connecte Instagram dans "
+                           "l'onglet Stories (une seule fois), puis relance.")
+    if not u:
+        raise RuntimeError(f"Le compte Instagram « {user} » n'existe pas.")
+    name = u.get("full_name") or user
+    if u.get("is_private") and not u.get("followed_by_viewer"):
+        raise RuntimeError("Ce compte Instagram est privé : ses vidéos ne sont pas accessibles.")
+    uid = u.get("id")
+    want = limit if (limit and sort == "recent") else 1000
+    vids, seen = [], set()
+
+    def add(m):
+        v = _ig_media(m)
+        if v and v["url"] not in seen:
+            seen.add(v["url"])
+            vids.append(v)
+
+    if cookiefile:
+        # 1) l'onglet Reels du compte
+        max_id, pages = "", 0
+        while len(vids) < want and pages < 120:
+            data = {"target_user_id": uid, "page_size": "12", "include_feed_video": "true"}
+            if max_id:
+                data["max_id"] = max_id
+            r = _ig_get(s, "POST", "https://www.instagram.com/api/v1/clips/user/", log, data=data)
+            if r.status_code != 200:
+                break
+            j = r.json()
+            for it in j.get("items") or []:
+                add(it.get("media") or it)
+            pi = j.get("paging_info") or {}
+            max_id, pages = pi.get("max_id"), pages + 1
+            if not pi.get("more_available") or not max_id:
+                break
+            if pages % 5 == 0:
+                log(f"Instagram : {len(vids)} vidéos trouvées…")
+            _t.sleep(1.2)
+        # 2) secours : toutes les publications (on garde les vidéos)
+        if not vids:
+            max_id, pages = "", 0
+            while len(vids) < want and pages < 120:
+                params = {"count": 12}
+                if max_id:
+                    params["max_id"] = max_id
+                r = _ig_get(s, "GET", f"https://www.instagram.com/api/v1/feed/user/{uid}/", log, params=params)
+                if r.status_code != 200:
+                    break
+                j = r.json()
+                for m in j.get("items") or []:
+                    add(m)
+                    for c in m.get("carousel_media") or []:
+                        add(dict(c, code=m.get("code")) if c.get("media_type") == 2 and len(
+                            m.get("carousel_media") or []) == 1 else None)
+                max_id, pages = j.get("next_max_id"), pages + 1
+                if not j.get("more_available") or not max_id:
+                    break
+                _t.sleep(1.2)
+    if not vids:  # sans connexion : les 12 dernières publications de la page profil
+        for e in ((u.get("edge_owner_to_timeline_media") or {}).get("edges") or []):
+            add(e.get("node") or {})
+        for e in ((u.get("edge_felix_video_timeline") or {}).get("edges") or []):
+            add(e.get("node") or {})
+        if vids and not cookiefile:
+            log("Instagram : sans connexion, seules les dernières vidéos sont visibles")
+    if not vids:
+        if not cookiefile:
+            raise RuntimeError("Instagram ne montre pas les vidéos de ce compte sans connexion. Connecte Instagram "
+                               "dans l'onglet Stories (une seule fois), puis relance.")
+        raise RuntimeError("Aucune vidéo trouvée sur ce compte Instagram.")
+    if sort == "popular":
+        vids.sort(key=lambda v: v["views"] or 0, reverse=True)
+    if limit:
+        vids = vids[:limit]
+    return name, vids

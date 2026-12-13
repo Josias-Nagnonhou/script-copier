@@ -40,6 +40,8 @@ h1 span{background:var(--lime);color:#111;padding:0 8px;border-radius:10px;box-d
 label{display:block;font-size:12px;font-weight:700;color:var(--muted);margin:0 0 6px;letter-spacing:.03em}
 input,select{width:100%;padding:13px 14px;border:1px solid var(--line);border-radius:13px;background:var(--soft);color:var(--ink);font:600 15px var(--body);min-width:0}
 #source,.bigin{border:2px solid var(--ink);background:var(--card);font-size:16px;padding:14px 16px}
+#mGal.yt .gi img{aspect-ratio:16/9;object-fit:cover}
+textarea.bigin{width:100%;resize:vertical;min-height:58px;font-family:inherit;color:var(--ink);border-radius:14px;line-height:1.4}
 input:focus-visible,select:focus-visible,button:focus-visible{outline:3px solid var(--lime);outline-offset:2px}
 button.pill{border:0;color:var(--ink);font-family:var(--body);cursor:pointer}
 .ytpanel{margin-bottom:18px}
@@ -776,13 +778,19 @@ dt{color:var(--muted);font-weight:700}dd{margin:0}
   </div>
 
   <div id="modeMd" role="tabpanel" hidden>
-    <h1>Colle un lien de post.<br>Récupère <span>toutes les photos</span>.</h1>
+    <h1>Colle un lien.<br>Récupère <span>toutes les photos</span>.</h1>
     <div class="bento">
       <section class="tile">
-        <label for="mUrl">Lien du post X (Twitter) ou TikTok</label>
-        <input id="mUrl" class="bigin" inputmode="url" placeholder="https://x.com/… ou https://www.tiktok.com/@…/photo/…" autocomplete="off">
+        <label for="mUrl">Post X ou TikTok, ou liens YouTube pour leurs miniatures</label>
+        <textarea id="mUrl" class="bigin" rows="2" inputmode="url" placeholder="https://x.com/… · https://www.tiktok.com/@…/photo/…&#10;ou plusieurs liens YouTube (un par ligne), ou le lien d'une chaîne YouTube" autocomplete="off"></textarea>
+        <div class="grid" id="mYtOpts" hidden>
+          <div><label for="mYtLim">Miniatures de la chaîne</label>
+            <select id="mYtLim"><option value="10">10 vidéos</option><option value="25">25 vidéos</option><option value="50" selected>50 vidéos</option><option value="100">100 vidéos</option><option value="200">200 vidéos</option><option value="0">Toutes</option></select></div>
+          <div><label for="mYtSort">Lesquelles</label>
+            <select id="mYtSort"><option value="recent">Plus récentes</option><option value="popular">Plus vues</option></select></div>
+        </div>
         <button class="go" id="mGo">Récupérer les médias →</button>
-        <p class="hint">Photos en qualité d'origine, sans filigrane. Pour un diaporama TikTok, la musique est récupérée aussi.</p>
+        <p class="hint">Photos en qualité d'origine, sans filigrane. Pour un diaporama TikTok, la musique est récupérée aussi. <b>YouTube</b> : colle autant de liens de vidéos que tu veux (ou une chaîne) et récupère toutes les miniatures d'un coup, en HD 1280×720, dans un ZIP.</p>
       </section>
       <aside class="tile stat">
         <span class="lbl">Médias trouvés</span>
@@ -1370,15 +1378,19 @@ const IOS=/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='M
 const MOBILE=IOS||/Android/i.test(navigator.userAgent);
 let mTimer=null,mBusy=false,mFiles=[],mSig='',mItems=[],mJob='';
 function canShareFiles(files){try{return !!(navigator.canShare&&navigator.canShare({files}))}catch(e){return false}}
-function mSetBusy(on){mBusy=on;$('#mGo').classList.toggle('busy',on);$('#mGo').textContent=on?'Kopi récupère…':'Récupérer les médias →';$('#mBar').classList.toggle('live',on)}
+function mSetBusy(on){mBusy=on;$('#mGo').classList.toggle('busy',on);$('#mGo').textContent=on?'Kopi récupère…':'Récupérer les médias →';$('#mBar').classList.toggle('live',on);if(!on&&typeof mYtCheck==='function')mYtCheck()}
 function mErr(m){$('#mState').innerHTML=`<div class="err">${esc(m)}</div>`;mSetBusy(false)}
 function dlLink(href,name){const a=document.createElement('a');a.href=href;a.download=name||'';document.body.appendChild(a);a.click();a.remove()}
-$('#mUrl').addEventListener('keydown',e=>{if(e.key==='Enter')$('#mGo').click()});
+$('#mUrl').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey&&!/youtu\.?be/i.test($('#mUrl').value)){e.preventDefault();$('#mGo').click()}});
+function mYtCheck(){const v=$('#mUrl').value,yt=/youtu\.?be/i.test(v);const chan=yt&&/youtube\.com\/(@|channel\/|c\/|user\/|playlist)/i.test(v);
+  $('#mYtOpts').hidden=!chan;$('#mGo').textContent=yt?'Récupérer les miniatures →':'Récupérer les médias →';
+  $('#mUrl').style.height='auto';$('#mUrl').style.height=Math.min(260,$('#mUrl').scrollHeight+4)+'px'}
+$('#mUrl').addEventListener('input',mYtCheck);
 $('#mGo').onclick=async()=>{
   if(mBusy)return;
   const url=$('#mUrl').value.trim();if(!url){$('#mUrl').focus();return}
-  mSetBusy(true);mFiles=[];['#mSave','#mZip'].forEach(s=>$(s).setAttribute('aria-disabled','true'));$('#mBox').hidden=true;
-  try{const r=await fetch('/api/media',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url})});
+  mSetBusy(true);mFiles=[];['#mSave','#mZip'].forEach(s=>$(s).setAttribute('aria-disabled','true'));$('#mBox').hidden=true;$('#mGal').classList.toggle('yt',/youtu\.?be/i.test(url));
+  try{const r=await fetch('/api/media',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,limit:+$('#mYtLim').value,sort:$('#mYtSort').value})});
     const d=await r.json();if(!r.ok)throw new Error(d.error||'Erreur');try{localStorage.setItem('mdJob',d.job_id)}catch(e){}mWatch(d.job_id)}
   catch(e){mErr(e.message)}
 };
@@ -1389,7 +1401,7 @@ function mTile(id,i){
   return `<figure class="gi">${view}<figcaption><b>${esc(i.title)}</b><small>${mo(i.size)}${i.method?' · '+i.method:''}</small><button type="button" class="chip c-sub gsave" data-n="${i.n}">Enregistrer</button></figcaption></figure>`;
 }
 async function mPrefetch(id,items){
-  mFiles=[];
+  mFiles=[];if(items.length>30)return;   // beaucoup de fichiers : le ZIP suffit (on ne charge pas tout dans le téléphone)
   for(const i of items.filter(x=>x.status==='done')){
     try{const b=await (await fetch(`/api/job/${id}/m/${i.n}`)).blob();mFiles.push({n:i.n,kind:i.kind,file:new File([b],i.name,{type:b.type||(i.kind==='photo'?'image/jpeg':i.kind==='video'?'video/mp4':'audio/mpeg')})})}catch(e){}
   }

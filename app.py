@@ -1505,12 +1505,135 @@ def run_media_job(job):
         job["finished"] = time.time()
 
 
+YT_VIDEO_RX = re.compile(r"(?:youtube\.com/(?:watch\?(?:[^ ]*&)?v=|shorts/|live/|embed/)|youtu\.be/)([A-Za-z0-9_-]{11})")
+
+
+def yt_thumb_get(url):
+    """Télécharge une image YouTube (direct, puis par le tunnel si YouTube refuse le serveur)."""
+    for proxy in ([None] + ([WARP["proxy"].replace("socks5://", "socks5h://")] if WARP["proxy"] else [])):
+        try:
+            r = requests.get(url, timeout=20, headers={"User-Agent": SOCIAL.UA},
+                             proxies={"https": proxy, "http": proxy} if proxy else None)
+            if r.status_code == 200 and r.headers.get("content-type", "").startswith("image") and len(r.content) > 2000:
+                return r.content
+            if r.status_code == 404:
+                return None
+        except requests.RequestException:
+            continue
+    return None
+
+
+def run_ytthumbs_job(job):
+    """Miniatures YouTube en masse : plusieurs liens de vidéos, une chaîne ou une playlist."""
+    text = job["text"]
+    print(f"[miniatures-yt {job['id']}] {text[:120]}", flush=True)
+    d = os.path.join(BASE, "m_" + job["id"])
+    os.makedirs(d, exist_ok=True)
+    job["dir"] = d
+    try:
+        job["phase"] = "listing"
+        vids, seen, names = [], set(), []
+        tokens = re.findall(r"https?://\S+|@[\w.-]+", text)
+        for t in tokens:
+            m = YT_VIDEO_RX.search(t)
+            if m:
+                if m.group(1) not in seen:
+                    seen.add(m.group(1))
+                    vids.append({"id": m.group(1), "title": ""})
+                continue
+            if not (t.startswith("@") or re.search(r"youtu\.?be", t)):
+                continue
+            src = normalize_source("youtube", t, "shorts" if "/shorts" in t else "videos")
+            job["source_name"] = "Recherche des vidéos de la chaîne…"
+            name, lst = list_videos("youtube", src, job["limit"], job["sort"])
+            names.append(name)
+            for v in lst:
+                mm = YT_VIDEO_RX.search(v["url"]) or re.search(r"([A-Za-z0-9_-]{11})$", v["url"])
+                if mm and mm.group(1) not in seen:
+                    seen.add(mm.group(1))
+                    vids.append({"id": mm.group(1), "title": v.get("title") or ""})
+        if not vids:
+            raise RuntimeError("Aucune vidéo YouTube trouvée. Colle des liens de vidéos YouTube, ou le lien d'une chaîne.")
+        vids = vids[:1000]
+        job["source_name"] = (names[0] if len(names) == 1 else "Miniatures YouTube") + f" · {len(vids)} vidéos"
+        job["items"] = [{"n": i + 1, "url": v["id"], "kind": "photo", "title": v["title"] or f"Vidéo {i + 1}",
+                         "status": "pending", "msg": "", "method": "", "text": "", "size": 0, "name": ""}
+                        for i, v in enumerate(vids)]
+        job["phase"] = "transcribing"
+
+        def one(it):
+            it["status"], it["msg"] = "working", "Téléchargement…"
+            vid = it["url"]
+            if it["title"].startswith("Vidéo ") and re.fullmatch(r"Vidéo \d+", it["title"]):
+                try:  # titre de la vidéo (pour nommer le fichier)
+                    px = WARP["proxy"].replace("socks5://", "socks5h://") if WARP["proxy"] else None
+                    o = requests.get("https://www.youtube.com/oembed", params={
+                        "url": f"https://www.youtube.com/watch?v={vid}", "format": "json"}, timeout=15,
+                        proxies={"https": px} if px else None).json()
+                    it["title"] = o.get("title") or it["title"]
+                except Exception:
+                    pass
+            for q, label in (("maxresdefault", "HD 1280×720"), ("sddefault", "640×480"), ("hqdefault", "480×360")):
+                data = yt_thumb_get(f"https://i.ytimg.com/vi/{vid}/{q}.jpg")
+                if data:
+                    break
+            if not data:
+                it["status"], it["msg"] = "error", "Miniature introuvable (vidéo supprimée ou privée ?)"
+                return
+            path = os.path.join(d, f"{it['n']:04d}.jpg")
+            with open(path, "wb") as f:
+                f.write(data)
+            try:
+                with Image.open(path) as im:
+                    label = f"{im.width}×{im.height}"
+            except Exception:
+                pass
+            it["name"] = f"{it['n']:03d} - {safe_name(it['title'], 70)}.jpg"
+            it.update(path=path, size=len(data), status="done", msg="", method=label)
+
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(one, job["items"]))
+        done = [i for i in job["items"] if i["status"] == "done"]
+        if not done:
+            raise RuntimeError(job["items"][0]["msg"] if job["items"] else "Rien à télécharger.")
+        job["file"] = os.path.join(BASE, job["id"] + ".zip")
+        with zipfile.ZipFile(job["file"], "w", zipfile.ZIP_STORED) as z:
+            for it in done:
+                z.write(it["path"], it["name"])
+        base = safe_name(names[0] if len(names) == 1 else "miniatures_youtube", 40).replace(" ", "_")
+        job["filename"] = f"{base}_{len(done)}_miniatures.zip"
+        job["zip_size"] = os.path.getsize(job["file"])
+        job["site"] = "youtube"
+        job["phase"] = "done"
+        print(f"[miniatures-yt {job['id']}] terminé : {len(done)}/{len(job['items'])}", flush=True)
+    except Exception as e:
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).replace("ERROR: ", "")
+        print(f"[miniatures-yt {job['id']}] erreur : {msg[:200]}", flush=True)
+        job["phase"], job["error"] = "error", msg[:300]
+    finally:
+        job["finished"] = time.time()
+
+
 @app.post("/api/media")
 def start_media():
     if not authed():
         return jsonify(error="Non connecté"), 401
     cleanup()
-    url = ((request.get_json(force=True) or {}).get("url") or "").strip()
+    d = request.get_json(force=True) or {}
+    url = (d.get("url") or "").strip()
+    if re.search(r"youtu\.?be|^@[\w.-]+$", url):  # miniatures YouTube (une ou plusieurs vidéos, ou une chaîne)
+        try:
+            limit = max(0, min(int(d.get("limit") or 0), 1000))
+        except (TypeError, ValueError):
+            limit = 0
+        job = {"id": uuid.uuid4().hex[:12], "platform": "media", "source": url[:300], "url": url[:300],
+               "text": url[:20000], "limit": limit, "sort": "popular" if d.get("sort") == "popular" else "recent",
+               "lang": "", "phase": "queued", "items": [], "source_name": "Miniatures YouTube", "error": "",
+               "created": time.time(), "zip_size": 0}
+        with LOCK:
+            JOBS[job["id"]] = job
+        threading.Thread(target=run_ytthumbs_job, args=(job,), daemon=True).start()
+        return jsonify(job_id=job["id"])
     m = re.search(r"https?://\S+", url)
     if not m:
         return jsonify(error="Colle le lien complet du post (il commence par https://)."), 400
@@ -6479,7 +6602,7 @@ def _keepalive():
     url = (os.environ.get("RENDER_EXTERNAL_URL") or "https://kopi-x5eh.onrender.com").rstrip("/") + "/ping"
     while True:
         time.sleep(240)
-        busy = any(j.get("platform") in ("ebook", "kit", "cover", "social", "audio", "clean", "thumb", "dub", "montage", "clip", "scripts", "youtube", "tiktok", "facebook", "audit") and j.get("phase") in ("queued", "transcribing", "listing", "analyzing", "rendering", "downloading", "working")
+        busy = any(j.get("platform") in ("ebook", "kit", "cover", "social", "media", "audio", "clean", "thumb", "dub", "montage", "clip", "scripts", "youtube", "tiktok", "facebook", "audit") and j.get("phase") in ("queued", "transcribing", "listing", "analyzing", "rendering", "downloading", "working")
                    for j in list(JOBS.values())) or any(j.get("export_state") == "working" for j in list(JOBS.values()))
         # un résultat terminé mais pas encore téléchargé : on reste éveillé jusqu'à 6 h pour ne pas le perdre
         waiting = any(j.get("phase") == "done" and not j.get("downloaded") and j.get("finished")

@@ -1657,6 +1657,24 @@ def job_media(jid, n):
     return send_file(it["path"], as_attachment=request.args.get("dl") == "1", download_name=it["name"], max_age=3600)
 
 
+@app.get("/api/job/<jid>/zipsel")
+def job_zip_selection(jid):
+    """ZIP des seules images cochées (?n=1,4,7)."""
+    if not authed():
+        return "Non connecté", 401
+    j = JOBS.get(jid) or {}
+    want = {int(x) for x in re.findall(r"\d+", request.args.get("n", ""))}
+    its = [i for i in j.get("items", []) if i["n"] in want and i["status"] == "done" and os.path.exists(i.get("path", ""))]
+    if not its:
+        return "Rien de coché, ou le serveur a redémarré (relance).", 404
+    z = os.path.join(BASE, f"{jid}_sel_{uuid.uuid4().hex[:6]}.zip")
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_STORED) as zf:
+        for it in its:
+            zf.write(it["path"], it["name"])
+    base = (j.get("filename") or "selection.zip").rsplit("_", 2)[0]
+    return send_file(z, as_attachment=True, download_name=f"{base}_{len(its)}_choisies.zip", mimetype="application/zip")
+
+
 @app.get("/api/job/<jid>/zip")
 def job_zip(jid):
     if not authed():

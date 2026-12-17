@@ -43,6 +43,9 @@ input,select{width:100%;padding:13px 14px;border:1px solid var(--line);border-ra
 #mGal.yt .gi img{aspect-ratio:16/9;object-fit:cover}
 .accmode{margin-bottom:14px}.accmode button{flex:1}
 .rlist{display:grid;gap:10px}
+.rsites{display:flex;gap:18px;margin:2px 0 6px}
+.ritem .site{display:inline-block;font-size:11px;font-weight:800;padding:2px 7px;border-radius:6px;margin-right:6px;color:#fff;background:#e62117;vertical-align:1px}.ritem .site.tt{background:#111}
+.ritem img.tt{object-fit:cover;aspect-ratio:16/9}
 .ritem{display:grid;grid-template-columns:auto 168px 1fr;gap:12px;align-items:start;padding:10px;background:var(--card);border:1px solid var(--line);border-radius:16px;cursor:pointer}
 .ritem.sel{outline:3px solid var(--ink);outline-offset:-3px}
 .ritem img{width:168px;aspect-ratio:16/9;object-fit:cover;border-radius:10px;background:var(--soft);display:block}
@@ -1223,16 +1226,18 @@ dt{color:var(--muted);font-weight:700}dd{margin:0}
       <div id="resForm" hidden>
         <label for="rQ">Ta question ou ton sujet</label>
         <textarea id="rQ" class="bigin" rows="3" placeholder="Ex. : comment construire une maison en Afrique avec un petit budget ? · les secrets des pactes de richesse · l'histoire du royaume du Dahomey…"></textarea>
+        <label>Chercher sur</label>
+        <div class="rsites"><label class="check"><input type="checkbox" id="rYt" checked>YouTube</label><label class="check"><input type="checkbox" id="rTt" checked>TikTok</label></div>
         <div class="grid">
           <div><label for="rLang">Vidéos en</label>
             <select id="rLang"><option value="fr" selected>Français</option><option value="en">Anglais</option><option value="es">Espagnol</option><option value="pt">Portugais</option><option value="ar">Arabe</option><option value="">Toutes langues</option></select></div>
-          <div><label for="rDur">Durée</label>
+          <div><label for="rDur">Durée (YouTube)</label>
             <select id="rDur"><option value="0">Toutes</option><option value="480" selected>Plus de 8 min (approfondies)</option><option value="1200">Plus de 20 min</option></select></div>
           <div><label for="rMax">Combien au maximum</label>
             <select id="rMax"><option value="20">20</option><option value="40" selected>40</option><option value="60">60</option><option value="100">100</option></select></div>
         </div>
         <button class="go" id="rGo">Chercher les vidéos →</button>
-        <p class="hint">Kopi lance plusieurs recherches YouTube sur ton sujet, puis l'IA garde seulement les vidéos qui en parlent <b>vraiment, en détail et concrètement</b> (pas le clickbait ni le hors-sujet). Tu coches celles que tu veux, et Kopi récupère tous leurs scripts dans un seul Word, prêt pour un ebook ou un script.</p>
+        <p class="hint">Kopi lance plusieurs recherches sur YouTube et TikTok sur ton sujet, puis l'IA garde seulement les vidéos qui en parlent <b>vraiment, en détail et concrètement</b> (pas le clickbait ni le hors-sujet). Tu coches celles que tu veux, et Kopi récupère tous leurs scripts dans un seul Word, prêt pour un ebook ou un script.</p>
       </div>
       <div id="accForm">
       <div class="seg" id="plat">
@@ -2688,7 +2693,8 @@ function rSelUpd(){const n=rSel.size;$('#rSelN').textContent=n?`${n} cochée${n>
   document.querySelectorAll('#rList .ritem').forEach(r=>{const on=rSel.has(r.dataset.id);r.classList.toggle('sel',on);r.querySelector('input').checked=on})}
 function fmtViews(v){return v>=1e6?(v/1e6).toFixed(1).replace('.0','')+' M':v>=1e3?Math.round(v/1e3)+' k':String(v||0)}
 function rRender(){
-  $('#rList').innerHTML=rRes.map(v=>`<div class="ritem" data-id="${v.id}"><label class="gpick"><input type="checkbox" aria-label="Cocher"><i></i></label><img src="https://i.ytimg.com/vi/${v.id}/mqdefault.jpg" alt="" loading="lazy" referrerpolicy="no-referrer"><div><b>${esc(v.title)}</b><small>${esc(v.channel)} · ${v.duration?fmtT(v.duration):'?'} · ${fmtViews(v.views)} vues · <a href="${v.url}" target="_blank" rel="noopener">voir</a></small><div class="why"><span class="sc">${Math.round(v.score)}/10</span>${esc(v.why||'')}</div></div></div>`).join('');
+  $('#rList').innerHTML=rRes.map(v=>{const tt=v.site==='tiktok';const img=tt?(v.thumb?`/api/research/${rJob}/thumb/${v.id}`:''):`https://i.ytimg.com/vi/${v.id}/mqdefault.jpg`;
+    return `<div class="ritem" data-id="${v.id}"><label class="gpick"><input type="checkbox" aria-label="Cocher"><i></i></label><img src="${img}" alt="" loading="lazy" referrerpolicy="no-referrer" class="${tt?'tt':''}" onerror="this.style.visibility='hidden'"><div><b><span class="site${tt?' tt':''}">${tt?'TikTok':'YouTube'}</span>${esc(v.title||'(sans description)')}</b><small>${esc(v.channel)} · ${v.duration?fmtT(v.duration):'?'} · ${fmtViews(v.views)} vues · <a href="${v.url}" target="_blank" rel="noopener">voir</a></small><div class="why"><span class="sc">${Math.round(v.score)}/10</span>${esc(v.why||'')}</div></div></div>`}).join('');
   rSelUpd();
 }
 $('#rList').addEventListener('click',e=>{if(e.target.closest('a'))return;const r=e.target.closest('.ritem');if(!r)return;e.preventDefault();const id=r.dataset.id;rSel.has(id)?rSel.delete(id):rSel.add(id);rSelUpd()});
@@ -2696,10 +2702,11 @@ $('#rAll').onclick=()=>{rRes.forEach(v=>rSel.add(v.id));rSelUpd()};
 $('#rNone').onclick=()=>{rSel.clear();rSelUpd()};
 $('#rGo').onclick=async()=>{
   const q=$('#rQ').value.trim();if(q.length<3){$('#rQ').focus();return}
+  if(!$('#rYt').checked&&!$('#rTt').checked){$('#state').innerHTML='<div class="err">Coche YouTube, TikTok ou les deux.</div>';return}
   if($('#rGo').classList.contains('busy'))return;
   $('#rGo').classList.add('busy');$('#rGo').textContent='Recherche en cours…';$('#resBox').hidden=true;rRes=[];rSel.clear();
   busy(true);$('#state').textContent='Kopi cherche les vidéos sur ce sujet…';$('#fill').style.width='3%';
-  try{const r=await fetch('/api/research',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q,lang:$('#rLang').value,min_dur:+$('#rDur').value,max:+$('#rMax').value})});
+  try{const r=await fetch('/api/research',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q,lang:$('#rLang').value,min_dur:+$('#rDur').value,max:+$('#rMax').value,sites:[$('#rYt').checked&&'youtube',$('#rTt').checked&&'tiktok'].filter(Boolean)})});
     const d=await r.json();if(!r.ok)throw new Error(d.error||'Erreur');rJob=d.job_id;rPoll()}
   catch(e){rDone();$('#state').innerHTML=`<div class="err">${esc(e.message)}</div>`}
 };
@@ -2710,7 +2717,8 @@ function rPoll(){clearInterval(rTimer);rTimer=setInterval(async()=>{let d;try{co
   clearInterval(rTimer);rDone();
   if(d.phase==='error'){$('#state').innerHTML=`<div class="err">${esc(d.error)}</div>`;return}
   rRes=d.results||[];rRes.filter(v=>v.score>=7).slice(0,25).forEach(v=>rSel.add(v.id));
-  $('#resTitle').textContent=`${rRes.length} vidéos sur « ${d.q.slice(0,80)} »`;$('#resBox').hidden=false;rRender();
+  const nY=rRes.filter(v=>v.site!=='tiktok').length,nT=rRes.length-nY;
+  $('#resTitle').textContent=`${rRes.length} vidéos sur « ${d.q.slice(0,80)} »`+(nY&&nT?` · ${nY} YouTube, ${nT} TikTok`:'');$('#resBox').hidden=false;rRender();
   $('#state').innerHTML=`<b>${rRes.length} vidéos retenues</b> sur le sujet, classées par l'IA (note /10). Les meilleures sont déjà cochées : ajuste puis clique sur « Récupérer les scripts ».`;
   $('#fill').style.width='100%';$('#resBox').scrollIntoView({behavior:'smooth',block:'start'});
 },2500)}

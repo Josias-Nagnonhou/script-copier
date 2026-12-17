@@ -609,13 +609,14 @@ def bot_message():
 
 
 def process_item(job, item):
+    P = item.get("platform") or ("tiktok" if "tiktok.com" in item["url"] else job["platform"])  # recherche mixte
     if job.get("blocked", 0) >= 3:  # YouTube bloque déjà : inutile d'insister
         item["status"], item["msg"] = "error", job["block_msg"]
         return
     item["status"] = "working"
     tmp = tempfile.mkdtemp(dir=BASE)
     try:
-        with yt_dlp.YoutubeDL(ydl_opts(job["platform"], skip_download=True)) as y:
+        with yt_dlp.YoutubeDL(ydl_opts(P, skip_download=True)) as y:
             info = y.extract_info(item["url"], download=False)
             item["title"] = info.get("title") or info.get("description") or item["title"]
             text = ""
@@ -631,21 +632,21 @@ def process_item(job, item):
             if not GROQ_KEY:
                 raise RuntimeError("Pas de sous-titres et aucune clé Groq configurée.")
             item["msg"] = "Transcription IA…"
-            text = transcribe_audio(job["platform"], item["url"], job["lang"], tmp)
+            text = transcribe_audio(P, item["url"], job["lang"], tmp)
             item["method"] = "IA"
         if not text:
             item["status"], item["msg"] = "empty", "Aucune parole détectée"
         else:
             item["text"], item["status"], item["msg"] = text, "done", ""
-        if job["platform"] == "youtube" and YT["status"] != "absent":
+        if P == "youtube" and YT["status"] != "absent":
             YT["status"] = "ok"
     except Exception as e:
         msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).replace("ERROR: ", "")
-        if job["platform"] == "youtube" and is_bot_block(msg):
+        if P == "youtube" and is_bot_block(msg):
             msg = bot_message()
             job["blocked"] = job.get("blocked", 0) + 1
             job["block_msg"] = msg
-        elif job["platform"] == "instagram" and re.search(r"login|log in|rate.?limit|not available|cookies|401|403",
+        elif P == "instagram" and re.search(r"login|log in|rate.?limit|not available|cookies|401|403",
                                                           msg, re.I):
             msg = ("Instagram demande d'être connecté : connecte Instagram dans l'onglet Stories (une seule fois)."
                    if IG["status"] != "ok" else "Instagram refuse cette vidéo (privée ou limite atteinte).")
@@ -719,7 +720,8 @@ def run_job(job):
             raise RuntimeError("Aucune vidéo trouvée sur ce compte.")
         job["source_name"] = name
         job["items"] = [{"n": i + 1, "url": v["url"], "title": v["title"], "status": "pending",
-                         "msg": "", "method": "", "text": ""} for i, v in enumerate(vids)]
+                         "msg": "", "method": "", "text": ""} | ({"platform": v["platform"]} if v.get("platform") else {})
+                        for i, v in enumerate(vids)]
         job["persist"] = True
         ST.save_job(job, "scripts", "running", job_params(job))
         ST.save_items(job)
@@ -876,7 +878,100 @@ def yt_search(q, n=30):
             continue
         out.append({"id": vid, "url": f"https://www.youtube.com/watch?v={vid}", "title": e.get("title") or "",
                     "channel": e.get("channel") or e.get("uploader") or "", "duration": e.get("duration") or 0,
-                    "views": e.get("view_count") or 0, "desc": (e.get("description") or "")[:300]})
+                    "views": e.get("view_count") or 0, "desc": (e.get("description") or "")[:300],
+                    "thumb": f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg", "site": "youtube"})
+    return out
+
+
+TT_VID_RX = re.compile(r"https?://(?:www\.)?tiktok\.com/@([\w.-]+)/video/(\d+)")
+
+
+def _tt_api_search(q, n):
+    """Recherche TikTok officielle du site web (marche surtout avec les cookies TikTok)."""
+    out = []
+    ck = COOKIES.get("TT_COOKIES")
+    s = requests.Session()
+    s.headers.update({"User-Agent": SOCIAL.UA, "Referer": "https://www.tiktok.com/search?q=" + requests.utils.quote(q),
+                      "Accept": "application/json, text/plain, */*"})
+    if ck:
+        import http.cookiejar
+        cj = http.cookiejar.MozillaCookieJar(ck)
+        try:
+            cj.load(ignore_discard=True, ignore_expires=True)
+            s.cookies = cj
+        except Exception:
+            pass
+    for off in range(0, n, 30):
+        r = s.get("https://www.tiktok.com/api/search/item/full/", timeout=20,
+                  params={"keyword": q, "offset": off, "count": 30, "aid": 1988, "app_language": "fr",
+                          "device_platform": "web_pc", "region": "FR"})
+        try:
+            j = r.json()
+        except ValueError:
+            break
+        for it in j.get("item_list") or []:
+            a = it.get("author") or {}
+            vid = it.get("id")
+            if vid and a.get("uniqueId"):
+                out.append({"id": "tt" + str(vid), "url": f"https://www.tiktok.com/@{a['uniqueId']}/video/{vid}",
+                            "title": (it.get("desc") or "")[:200], "channel": "@" + a["uniqueId"],
+                            "duration": (it.get("video") or {}).get("duration") or 0,
+                            "views": (it.get("stats") or {}).get("playCount") or 0, "desc": "",
+                            "thumb": (it.get("video") or {}).get("cover") or "", "site": "tiktok"})
+        if not j.get("has_more"):
+            break
+    return out
+
+
+def _web_search_tiktok(q):
+    """Secours : moteurs de recherche (« site:tiktok.com ») → liens de vidéos TikTok."""
+    import html as _h
+    import urllib.parse as up
+    urls = []
+    px = WARP["proxy"].replace("socks5://", "socks5h://") if WARP["proxy"] else None
+    hdr = {"User-Agent": SOCIAL.UA, "Accept-Language": "fr-FR,fr;q=0.9"}
+    tries = [("POST", "https://html.duckduckgo.com/html/", {"data": {"q": f"site:tiktok.com {q}"}}),
+             ("GET", "https://www.bing.com/search", {"params": {"q": f"site:tiktok.com {q}", "count": 50}})]
+    for method, url, kw in tries:
+        for proxy in (None, px):
+            try:
+                r = requests.request(method, url, headers=hdr, timeout=20,
+                                     proxies={"https": proxy, "http": proxy} if proxy else None, **kw)
+                txt = up.unquote(_h.unescape(r.text))
+                for m in TT_VID_RX.finditer(txt):
+                    u = f"https://www.tiktok.com/@{m.group(1)}/video/{m.group(2)}"
+                    if u not in urls:
+                        urls.append(u)
+                if urls:
+                    break
+            except requests.RequestException:
+                continue
+    return urls
+
+
+def tt_search(q, n=30, log=print):
+    try:
+        res = _tt_api_search(q, n)
+        if res:
+            log(f"TikTok : {len(res)} vidéos (recherche TikTok)")
+            return res
+    except Exception as e:
+        log(f"TikTok recherche directe : {str(e)[:100]}")
+    urls = _web_search_tiktok(q)[:n]
+    log(f"TikTok : {len(urls)} liens trouvés par les moteurs de recherche")
+    out = []
+
+    def meta(u):
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts("tiktok", skip_download=True)) as y:
+                i = y.extract_info(u, download=False)
+            return {"id": "tt" + str(i.get("id")), "url": u, "title": (i.get("description") or i.get("title") or "")[:200],
+                    "channel": "@" + (i.get("uploader") or i.get("channel") or ""), "duration": i.get("duration") or 0,
+                    "views": i.get("view_count") or 0, "desc": "", "thumb": i.get("thumbnail") or "", "site": "tiktok"}
+        except Exception:
+            return None
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        out = [r for r in ex.map(meta, urls) if r]
     return out
 
 
@@ -901,27 +996,32 @@ def run_research(job):
         except Exception as e:
             print(f"[recherche {job['id']}] reformulation : {str(e)[:120]}", flush=True)
         seen, found = set(), []
-        for k, sq in enumerate(queries):
-            job["step"] = f"Recherche sur YouTube {k + 1}/{len(queries)} : « {sq[:60]} »"
-            job["pct"] = 5 + 45 * k / len(queries)
+        steps = ([("youtube", sq) for sq in queries] if "youtube" in job["sites"] else []) + \
+                ([("tiktok", sq) for sq in queries[:4]] if "tiktok" in job["sites"] else [])
+        for k, (site, sq) in enumerate(steps):
+            job["step"] = f"Recherche sur {'YouTube' if site == 'youtube' else 'TikTok'} {k + 1}/{len(steps)} : « {sq[:60]} »"
+            job["pct"] = 5 + 45 * k / len(steps)
             try:
-                for v in yt_search(sq, 30):
+                for v in (yt_search(sq, 30) if site == "youtube" else
+                          tt_search(sq, 30, log=lambda m: print(f"[recherche {job['id']}] {m}", flush=True))):
                     if v["id"] not in seen:
                         seen.add(v["id"])
                         found.append(v)
             except Exception as e:
-                print(f"[recherche {job['id']}] « {sq[:50]} » : {str(e)[:120]}", flush=True)
+                print(f"[recherche {job['id']}] {site} « {sq[:50]} » : {str(e)[:120]}", flush=True)
+        job["counts"] = {x: sum(1 for v in found if v["site"] == x) for x in ("youtube", "tiktok")}
+        print(f"[recherche {job['id']}] trouvées : {job['counts']}", flush=True)
         if not found:
             raise RuntimeError("YouTube n'a renvoyé aucune vidéo pour ce sujet. Reformule ta question.")
         mind = job["min_dur"]
-        pool = [v for v in found if (v["duration"] or 0) >= max(mind, 90)] or found
+        pool = [v for v in found if (v["duration"] or 0) >= (max(mind, 90) if v["site"] == "youtube" else 20)] or found
         # l'IA note chaque vidéo : vraiment sur le sujet ? concrète et détaillée ?
         job["step"], job["pct"] = f"L'IA trie {len(pool)} vidéos (sujet, profondeur, concret)…", 55
         scores = {}
         B = 35
         for b0 in range(0, len(pool), B):
             batch = pool[b0:b0 + B]
-            lines = "\n".join(f"{b0 + i}. {v['title']} | chaîne : {v['channel']} | {round((v['duration'] or 0) / 60)} min"
+            lines = "\n".join(f"{b0 + i}. [{v['site']}] {v['title']} | chaîne : {v['channel']} | {round((v['duration'] or 0) / 60, 1)} min"
                               f" | {v['views'] or 0} vues | {v['desc'][:160]}" for i, v in enumerate(batch))
             try:
                 res = parse_json_obj(groq_chat([{"role": "user", "content": (
@@ -929,7 +1029,8 @@ def run_research(job):
                     "Voici des vidéos YouTube trouvées. Note chacune de 0 à 10 : est-ce qu'elle traite VRAIMENT ce "
                     "sujet, de façon concrète, détaillée et approfondie (explications, exemples, méthodes, faits), "
                     "plutôt que du clickbait, un simple avis rapide, une musique ou un hors-sujet ? Une vidéo longue et "
-                    "précise sur le sujet = 8 à 10. Hors sujet = 0 à 3.\n"
+                    "précise sur le sujet = 8 à 10. Une vidéo TikTok courte mais riche en conseils concrets sur le sujet "
+                    "peut aussi avoir 7 à 9. Hors sujet = 0 à 3.\n"
                     "Pour chacune, donne aussi en 8 mots maximum, en français, ce qu'elle apporte.\n"
                     f"{lines}\n"
                     "Réponds en JSON : {\"r\": [{\"i\": 0, \"s\": 8, \"why\": \"...\"}]}")}], max_tokens=3500,
@@ -944,7 +1045,15 @@ def run_research(job):
             v["score"], v["why"] = scores.get(i, (5.0, ""))
         good = [v for v in pool if v["score"] >= 6] or sorted(pool, key=lambda v: -v["score"])[:20]
         good.sort(key=lambda v: (-v["score"], -(v["views"] or 0)))
-        job["results"] = good[:job["max"]]
+        # mélange équitable : on garde aussi les meilleures TikTok même si YouTube domine
+        yt = [v for v in good if v["site"] == "youtube"]
+        tt = [v for v in good if v["site"] == "tiktok"]
+        if yt and tt:
+            nt = min(len(tt), max(job["max"] // 3, job["max"] - len(yt)))
+            keep = sorted(yt[:job["max"] - nt] + tt[:nt], key=lambda v: (-v["score"], -(v["views"] or 0)))
+        else:
+            keep = good[:job["max"]]
+        job["results"] = keep
         job["phase"], job["step"], job["pct"] = "done", "", 100
         print(f"[recherche {job['id']}] {len(found)} vidéos trouvées, {len(job['results'])} retenues", flush=True)
     except Exception as e:
@@ -973,7 +1082,8 @@ def start_research():
     job = {"id": uuid.uuid4().hex[:12], "platform": "research", "source": q, "url": "", "q": q,
            "lang": d.get("lang") if d.get("lang") in RESEARCH_LANG else "", "max": mx, "min_dur": mind,
            "phase": "queued", "items": [], "source_name": q, "error": "", "created": time.time(),
-           "step": "", "pct": 2, "results": [], "downloaded": True}
+           "step": "", "pct": 2, "results": [], "downloaded": True,
+           "sites": [x for x in (d.get("sites") or ["youtube", "tiktok"]) if x in ("youtube", "tiktok")] or ["youtube"]}
     with LOCK:
         JOBS[job["id"]] = job
     threading.Thread(target=run_research, args=(job,), daemon=True).start()
@@ -988,8 +1098,34 @@ def research_status(jid):
     if not j or j.get("platform") != "research":
         return jsonify(error="Recherche introuvable (le serveur a redémarré). Relance-la."), 404
     return jsonify(phase=j["phase"], error=j["error"], step=j.get("step", ""), pct=j.get("pct", 0), q=j["q"],
-                   results=[{k: v.get(k) for k in ("id", "url", "title", "channel", "duration", "views", "score", "why")}
+                   counts=j.get("counts") or {},
+                   results=[{k: v.get(k) for k in ("id", "url", "title", "channel", "duration", "views", "score", "why",
+                                                   "site")} | {"thumb": bool(v.get("thumb"))}
                             for v in j.get("results") or []])
+
+
+@app.get("/api/research/<jid>/thumb/<vid>")
+def research_thumb(jid, vid):
+    if not authed():
+        return "Non connecté", 401
+    v = next((x for x in (JOBS.get(jid) or {}).get("results") or [] if x["id"] == vid), None)
+    if not v or not v.get("thumb"):
+        return "", 404
+    if "thumb_img" not in v:
+        v["thumb_img"] = None
+        try:
+            r = requests.get(v["thumb"], timeout=15, headers={"User-Agent": SOCIAL.UA,
+                                                              "Referer": "https://www.tiktok.com/"})
+            im = Image.open(io.BytesIO(r.content)).convert("RGB")
+            im.thumbnail((360, 360))
+            b = io.BytesIO()
+            im.save(b, "JPEG", quality=78)
+            v["thumb_img"] = b.getvalue()
+        except Exception:
+            pass
+    if not v["thumb_img"]:
+        return "", 404
+    return send_file(io.BytesIO(v["thumb_img"]), mimetype="image/jpeg", max_age=3600)
 
 
 @app.post("/api/research/<jid>/scripts")
@@ -1002,7 +1138,8 @@ def research_scripts(jid):
         return jsonify(error="Recherche introuvable (le serveur a redémarré). Relance-la."), 404
     d = request.get_json(force=True, silent=True) or {}
     ids = set(d.get("ids") or [])
-    vids = [{"url": v["url"], "title": v["title"]} for v in j.get("results") or [] if v["id"] in ids]
+    vids = [{"url": v["url"], "title": v["title"], "platform": v.get("site", "youtube")}
+            for v in j.get("results") or [] if v["id"] in ids]
     if not vids:
         return jsonify(error="Coche au moins une vidéo."), 400
     job = {"id": uuid.uuid4().hex[:12], "platform": "youtube", "source": j["q"], "url": "recherche",

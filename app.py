@@ -1043,8 +1043,12 @@ def run_research(job):
             job["pct"] = 55 + 40 * min(len(pool), b0 + B) / len(pool)
         for i, v in enumerate(pool):
             v["score"], v["why"] = scores.get(i, (5.0, ""))
-        good = [v for v in pool if v["score"] >= 6] or sorted(pool, key=lambda v: -v["score"])[:20]
-        good.sort(key=lambda v: (-v["score"], -(v["views"] or 0)))
+        ranked = sorted(pool, key=lambda v: (-v["score"], -(v["views"] or 0)))
+        good = [v for v in ranked if v["score"] >= 6]
+        want = min(job["max"], 15)
+        if len(good) < want:  # trop sévère : on complète avec les suivantes les plus proches du sujet
+            good += [v for v in ranked if 3 <= v["score"] < 6][:want - len(good)]
+        print(f"[recherche {job['id']}] notées : {len(scores)}/{len(pool)}", flush=True)
         # mélange équitable : on garde aussi les meilleures TikTok même si YouTube domine
         yt = [v for v in good if v["site"] == "youtube"]
         tt = [v for v in good if v["site"] == "tiktok"]

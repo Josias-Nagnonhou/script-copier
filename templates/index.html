@@ -41,6 +41,18 @@ label{display:block;font-size:12px;font-weight:700;color:var(--muted);margin:0 0
 input,select{width:100%;padding:13px 14px;border:1px solid var(--line);border-radius:13px;background:var(--soft);color:var(--ink);font:600 15px var(--body);min-width:0}
 #source,.bigin{border:2px solid var(--ink);background:var(--card);font-size:16px;padding:14px 16px}
 #mGal.yt .gi img{aspect-ratio:16/9;object-fit:cover}
+.accmode{margin-bottom:14px}.accmode button{flex:1}
+.rlist{display:grid;gap:10px}
+.ritem{display:grid;grid-template-columns:auto 168px 1fr;gap:12px;align-items:start;padding:10px;background:var(--card);border:1px solid var(--line);border-radius:16px;cursor:pointer}
+.ritem.sel{outline:3px solid var(--ink);outline-offset:-3px}
+.ritem img{width:168px;aspect-ratio:16/9;object-fit:cover;border-radius:10px;background:var(--soft);display:block}
+.ritem{position:relative}.ritem .gpick{position:relative;top:auto;left:auto}
+.ritem b{font-size:15px;line-height:1.3;display:block}
+.ritem small{color:var(--muted);font-size:12.5px;display:block;margin-top:4px}
+.ritem .why{font-size:13px;margin-top:6px;color:var(--ink)}
+.ritem .sc{display:inline-block;font-weight:800;font-size:12px;padding:2px 8px;border-radius:999px;background:var(--acc,#d9f24a);margin-right:6px}
+.ritem a{color:inherit}
+@media(max-width:560px){.ritem{grid-template-columns:auto 110px 1fr;gap:8px}.ritem img{width:110px}.ritem b{font-size:14px}}
 .mpick{position:sticky;top:8px;z-index:5;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;margin:0 0 12px;background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:0 6px 20px rgba(0,0,0,.08)}
 .mpick[hidden]{display:none}
 .mpick #mSelN{font-weight:700;font-size:14px;margin-right:auto}
@@ -50,7 +62,7 @@ input,select{width:100%;padding:13px 14px;border:1px solid var(--line);border-ra
 .gpick input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
 .gpick i{width:14px;height:8px;border:solid var(--ink);border-width:0 0 3px 3px;transform:rotate(-45deg) translate(1px,-2px);opacity:0}
 .gi.sel{outline:3px solid var(--ink);outline-offset:-3px}
-.gi.sel .gpick{background:var(--acc,#d9f24a)}.gi.sel .gpick i{opacity:1}
+.gi.sel .gpick,.ritem.sel .gpick{background:var(--acc,#d9f24a)}.gi.sel .gpick i,.ritem.sel .gpick i{opacity:1}
 #mGal.yt .gview{cursor:pointer}
 @media(max-width:560px){.mpick .btn{width:100%}#mGal.yt{grid-template-columns:1fr 1fr}}
 
@@ -1207,6 +1219,22 @@ dt{color:var(--muted);font-weight:700}dd{margin:0}
   <div class="bento">
     <section class="tile">
       {% if not groq %}<div class="warn">Clé Groq non trouvée : seules les vidéos avec sous-titres pourront être copiées.</div>{% endif %}
+      <div class="seg accmode" id="accMode"><button data-m="acc" class="on">Un compte ou un lien</button><button data-m="res">🔎 Recherche par sujet</button></div>
+      <div id="resForm" hidden>
+        <label for="rQ">Ta question ou ton sujet</label>
+        <textarea id="rQ" class="bigin" rows="3" placeholder="Ex. : comment construire une maison en Afrique avec un petit budget ? · les secrets des pactes de richesse · l'histoire du royaume du Dahomey…"></textarea>
+        <div class="grid">
+          <div><label for="rLang">Vidéos en</label>
+            <select id="rLang"><option value="fr" selected>Français</option><option value="en">Anglais</option><option value="es">Espagnol</option><option value="pt">Portugais</option><option value="ar">Arabe</option><option value="">Toutes langues</option></select></div>
+          <div><label for="rDur">Durée</label>
+            <select id="rDur"><option value="0">Toutes</option><option value="480" selected>Plus de 8 min (approfondies)</option><option value="1200">Plus de 20 min</option></select></div>
+          <div><label for="rMax">Combien au maximum</label>
+            <select id="rMax"><option value="20">20</option><option value="40" selected>40</option><option value="60">60</option><option value="100">100</option></select></div>
+        </div>
+        <button class="go" id="rGo">Chercher les vidéos →</button>
+        <p class="hint">Kopi lance plusieurs recherches YouTube sur ton sujet, puis l'IA garde seulement les vidéos qui en parlent <b>vraiment, en détail et concrètement</b> (pas le clickbait ni le hors-sujet). Tu coches celles que tu veux, et Kopi récupère tous leurs scripts dans un seul Word, prêt pour un ebook ou un script.</p>
+      </div>
+      <div id="accForm">
       <div class="seg" id="plat">
         <button data-p="tiktok" class="on">TikTok</button>
         <button data-p="youtube">YouTube</button>
@@ -1235,6 +1263,7 @@ dt{color:var(--muted);font-weight:700}dd{margin:0}
       <button class="go" id="go">Copier les scripts →</button>
       <p class="hint">Marche aussi avec une playlist YouTube ou une seule vidéo.</p>
       <p class="hint" id="igHint" hidden><b>Instagram</b> : colle le lien d'un compte pour avoir les scripts de tous ses reels, ou le lien d'un seul reel. Pour lire un compte en entier, Instagram demande d'être connecté : connecte-le une fois dans l'onglet <b>Stories</b> (compte secondaire conseillé).</p>
+      </div>
     </section>
 
     <aside class="tile stat">
@@ -1251,7 +1280,17 @@ dt{color:var(--muted);font-weight:700}dd{margin:0}
     </aside>
   </div>
 
-  <details class="tile histpanel" id="histPanel">
+  <section class="list" id="resBox" hidden>
+      <h2 id="resTitle">Vidéos trouvées</h2>
+      <div class="mpick" id="resPick">
+        <button type="button" class="chip" id="rAll">Tout cocher</button>
+        <button type="button" class="chip" id="rNone">Tout décocher</button>
+        <span id="rSelN">0 cochée</span>
+        <button type="button" class="btn dl" id="rDo" aria-disabled="true">Récupérer les scripts</button>
+      </div>
+      <div class="rlist" id="rList"></div>
+    </section>
+    <details class="tile histpanel" id="histPanel">
     <summary><h2>Historique de tes copies de scripts</h2><span class="hint">Retrouve et retélécharge toutes tes copies, même des jours après.</span></summary>
     <p class="hint" id="histNote"></p>
     <div id="histList"><p class="hint">Chargement…</p></div>
@@ -2637,6 +2676,53 @@ $('#go').onclick=async()=>{
     watch(d.job_id);
   }catch(e){busy(false);$('#state').innerHTML=`<div class="err">${esc(e.message)}</div>`}
 };
+
+/* ---------- Recherche par sujet : les vidéos YouTube qui en parlent, puis leurs scripts ---------- */
+let rJob=null,rTimer=null,rRes=[];const rSel=new Set();
+document.querySelectorAll('#accMode button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('#accMode button').forEach(x=>x.classList.toggle('on',x===b));
+  const res=b.dataset.m==='res';$('#resForm').hidden=!res;$('#accForm').hidden=res;
+  $('#resBox').hidden=!res||!rRes.length;try{localStorage.setItem('accMode',b.dataset.m)}catch(e){}});
+function rSelUpd(){const n=rSel.size;$('#rSelN').textContent=n?`${n} cochée${n>1?'s':''}`:'Rien de coché';
+  $('#rDo').textContent=n?`Récupérer les scripts (${n})`:'Récupérer les scripts';$('#rDo').setAttribute('aria-disabled',n?'false':'true');
+  document.querySelectorAll('#rList .ritem').forEach(r=>{const on=rSel.has(r.dataset.id);r.classList.toggle('sel',on);r.querySelector('input').checked=on})}
+function fmtViews(v){return v>=1e6?(v/1e6).toFixed(1).replace('.0','')+' M':v>=1e3?Math.round(v/1e3)+' k':String(v||0)}
+function rRender(){
+  $('#rList').innerHTML=rRes.map(v=>`<div class="ritem" data-id="${v.id}"><label class="gpick"><input type="checkbox" aria-label="Cocher"><i></i></label><img src="https://i.ytimg.com/vi/${v.id}/mqdefault.jpg" alt="" loading="lazy" referrerpolicy="no-referrer"><div><b>${esc(v.title)}</b><small>${esc(v.channel)} · ${v.duration?fmtT(v.duration):'?'} · ${fmtViews(v.views)} vues · <a href="${v.url}" target="_blank" rel="noopener">voir</a></small><div class="why"><span class="sc">${Math.round(v.score)}/10</span>${esc(v.why||'')}</div></div></div>`).join('');
+  rSelUpd();
+}
+$('#rList').addEventListener('click',e=>{if(e.target.closest('a'))return;const r=e.target.closest('.ritem');if(!r)return;e.preventDefault();const id=r.dataset.id;rSel.has(id)?rSel.delete(id):rSel.add(id);rSelUpd()});
+$('#rAll').onclick=()=>{rRes.forEach(v=>rSel.add(v.id));rSelUpd()};
+$('#rNone').onclick=()=>{rSel.clear();rSelUpd()};
+$('#rGo').onclick=async()=>{
+  const q=$('#rQ').value.trim();if(q.length<3){$('#rQ').focus();return}
+  if($('#rGo').classList.contains('busy'))return;
+  $('#rGo').classList.add('busy');$('#rGo').textContent='Recherche en cours…';$('#resBox').hidden=true;rRes=[];rSel.clear();
+  busy(true);$('#state').textContent='Kopi cherche les vidéos sur ce sujet…';$('#fill').style.width='3%';
+  try{const r=await fetch('/api/research',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q,lang:$('#rLang').value,min_dur:+$('#rDur').value,max:+$('#rMax').value})});
+    const d=await r.json();if(!r.ok)throw new Error(d.error||'Erreur');rJob=d.job_id;rPoll()}
+  catch(e){rDone();$('#state').innerHTML=`<div class="err">${esc(e.message)}</div>`}
+};
+function rDone(){$('#rGo').classList.remove('busy');$('#rGo').textContent='Chercher les vidéos →';busy(false)}
+function rPoll(){clearInterval(rTimer);rTimer=setInterval(async()=>{let d;try{const r=await fetch('/api/research/'+rJob);d=await r.json();if(!r.ok)throw new Error(d.error)}catch(e){if(e.message){clearInterval(rTimer);rDone();$('#state').innerHTML=`<div class="err">${esc(e.message)}</div>`}return}
+  $('#fill').style.width=Math.max(3,d.pct||0)+'%';
+  if(d.phase!=='done'&&d.phase!=='error'){$('#state').textContent=d.step||'Recherche…';return}
+  clearInterval(rTimer);rDone();
+  if(d.phase==='error'){$('#state').innerHTML=`<div class="err">${esc(d.error)}</div>`;return}
+  rRes=d.results||[];rRes.filter(v=>v.score>=7).slice(0,25).forEach(v=>rSel.add(v.id));
+  $('#resTitle').textContent=`${rRes.length} vidéos sur « ${d.q.slice(0,80)} »`;$('#resBox').hidden=false;rRender();
+  $('#state').innerHTML=`<b>${rRes.length} vidéos retenues</b> sur le sujet, classées par l'IA (note /10). Les meilleures sont déjà cochées : ajuste puis clique sur « Récupérer les scripts ».`;
+  $('#fill').style.width='100%';$('#resBox').scrollIntoView({behavior:'smooth',block:'start'});
+},2500)}
+$('#rDo').onclick=async()=>{
+  if(!rSel.size)return;
+  try{const r=await fetch(`/api/research/${rJob}/scripts`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:[...rSel],lang:''})});
+    const d=await r.json();if(!r.ok)throw new Error(d.error||'Erreur');
+    try{localStorage.setItem('job',d.job_id)}catch(e){}
+    busy(true);setActs(false);watch(d.job_id);window.scrollTo({top:0,behavior:'smooth'});}
+  catch(e){$('#state').innerHTML=`<div class="err">${esc(e.message)}</div>`}
+};
+try{if(localStorage.getItem('accMode')==='res')document.querySelector('#accMode button[data-m="res"]').click()}catch(e){}
 function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 function chip(i){
   if(i.status==='done')return i.method==='IA'?'<span class="chip c-ia">IA</span>':'<span class="chip c-sub">sous-titres</span>';

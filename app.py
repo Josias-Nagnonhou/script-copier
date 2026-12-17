@@ -711,7 +711,10 @@ def run_job(job):
     print(f"[tâche {job['id']}] {job['platform']} {job['url']} (max {job['limit'] or 'toutes'})", flush=True)
     try:
         job["phase"] = "listing"
-        name, vids = list_videos(job["platform"], job["url"], job["limit"], job["sort"])
+        if job.get("preset"):  # vidéos choisies dans une recherche par sujet
+            name, vids = job["source_name"], job["preset"]
+        else:
+            name, vids = list_videos(job["platform"], job["url"], job["limit"], job["sort"])
         if not vids:
             raise RuntimeError("Aucune vidéo trouvée sur ce compte.")
         job["source_name"] = name
@@ -852,6 +855,160 @@ def start():
            "limit": max(0, min(limit, 1000)), "sort": "popular" if d.get("sort") == "popular" else "recent",
            "lang": (d.get("lang") or "").strip()[:5], "phase": "queued", "items": [],
            "source_name": raw, "error": "", "created": time.time()}
+    with LOCK:
+        JOBS[job["id"]] = job
+    threading.Thread(target=run_job, args=(job,), daemon=True).start()
+    return jsonify(job_id=job["id"])
+
+
+# ---------------------------------------------------------------- Recherche par sujet : les vidéos YouTube qui en parlent
+RESEARCH_LANG = {"fr": "français", "en": "anglais", "es": "espagnol", "pt": "portugais", "ar": "arabe", "": ""}
+
+
+def yt_search(q, n=30):
+    o = ydl_opts("youtube", skip_download=True, extract_flat=True)
+    with yt_dlp.YoutubeDL(o) as y:
+        info = y.extract_info(f"ytsearch{n}:{q}", download=False)
+    out = []
+    for e in info.get("entries") or []:
+        vid = e.get("id")
+        if not vid or len(vid) != 11:
+            continue
+        out.append({"id": vid, "url": f"https://www.youtube.com/watch?v={vid}", "title": e.get("title") or "",
+                    "channel": e.get("channel") or e.get("uploader") or "", "duration": e.get("duration") or 0,
+                    "views": e.get("view_count") or 0, "desc": (e.get("description") or "")[:300]})
+    return out
+
+
+def run_research(job):
+    q, lang = job["q"], job["lang"]
+    lname = RESEARCH_LANG.get(lang, "")
+    print(f"[recherche {job['id']}] « {q[:100]} » ({lang or 'toutes langues'})", flush=True)
+    try:
+        job["phase"], job["step"] = "listing", "L'IA prépare les recherches…"
+        queries = [q]
+        try:
+            res = parse_json_obj(groq_chat([{"role": "user", "content": (
+                "Tu aides à trouver sur YouTube les vidéos les plus complètes et concrètes sur un sujet.\n"
+                f"Sujet / question : « {q} »\n"
+                + (f"Les recherches doivent être écrites en {lname}.\n" if lname else "")
+                + "Donne 6 recherches YouTube différentes et complémentaires (mots-clés courts, comme un humain "
+                  "les taperait) : la question reformulée, des angles précis du sujet, et des formats approfondis "
+                  "(explication complète, conférence, documentaire, témoignage, tutoriel pas à pas, interview "
+                  "d'expert). Réponds en JSON : {\"q\": [\"...\"]}")}], max_tokens=600, json_mode=True,
+                tag="recherche"))
+            queries += [x for x in (res.get("q") or []) if isinstance(x, str) and x.strip()][:6]
+        except Exception as e:
+            print(f"[recherche {job['id']}] reformulation : {str(e)[:120]}", flush=True)
+        seen, found = set(), []
+        for k, sq in enumerate(queries):
+            job["step"] = f"Recherche sur YouTube {k + 1}/{len(queries)} : « {sq[:60]} »"
+            job["pct"] = 5 + 45 * k / len(queries)
+            try:
+                for v in yt_search(sq, 30):
+                    if v["id"] not in seen:
+                        seen.add(v["id"])
+                        found.append(v)
+            except Exception as e:
+                print(f"[recherche {job['id']}] « {sq[:50]} » : {str(e)[:120]}", flush=True)
+        if not found:
+            raise RuntimeError("YouTube n'a renvoyé aucune vidéo pour ce sujet. Reformule ta question.")
+        mind = job["min_dur"]
+        pool = [v for v in found if (v["duration"] or 0) >= max(mind, 90)] or found
+        # l'IA note chaque vidéo : vraiment sur le sujet ? concrète et détaillée ?
+        job["step"], job["pct"] = f"L'IA trie {len(pool)} vidéos (sujet, profondeur, concret)…", 55
+        scores = {}
+        B = 35
+        for b0 in range(0, len(pool), B):
+            batch = pool[b0:b0 + B]
+            lines = "\n".join(f"{b0 + i}. {v['title']} | chaîne : {v['channel']} | {round((v['duration'] or 0) / 60)} min"
+                              f" | {v['views'] or 0} vues | {v['desc'][:160]}" for i, v in enumerate(batch))
+            try:
+                res = parse_json_obj(groq_chat([{"role": "user", "content": (
+                    f"Question de l'utilisateur : « {q} »\n"
+                    "Voici des vidéos YouTube trouvées. Note chacune de 0 à 10 : est-ce qu'elle traite VRAIMENT ce "
+                    "sujet, de façon concrète, détaillée et approfondie (explications, exemples, méthodes, faits), "
+                    "plutôt que du clickbait, un simple avis rapide, une musique ou un hors-sujet ? Une vidéo longue et "
+                    "précise sur le sujet = 8 à 10. Hors sujet = 0 à 3.\n"
+                    "Pour chacune, donne aussi en 8 mots maximum, en français, ce qu'elle apporte.\n"
+                    f"{lines}\n"
+                    "Réponds en JSON : {\"r\": [{\"i\": 0, \"s\": 8, \"why\": \"...\"}]}")}], max_tokens=3500,
+                    json_mode=True, tag="recherche"))
+                for x in res.get("r") or []:
+                    if isinstance(x, dict) and "i" in x:
+                        scores[int(x["i"])] = (float(x.get("s") or 0), str(x.get("why") or "")[:120])
+            except Exception as e:
+                print(f"[recherche {job['id']}] tri : {str(e)[:120]}", flush=True)
+            job["pct"] = 55 + 40 * min(len(pool), b0 + B) / len(pool)
+        for i, v in enumerate(pool):
+            v["score"], v["why"] = scores.get(i, (5.0, ""))
+        good = [v for v in pool if v["score"] >= 6] or sorted(pool, key=lambda v: -v["score"])[:20]
+        good.sort(key=lambda v: (-v["score"], -(v["views"] or 0)))
+        job["results"] = good[:job["max"]]
+        job["phase"], job["step"], job["pct"] = "done", "", 100
+        print(f"[recherche {job['id']}] {len(found)} vidéos trouvées, {len(job['results'])} retenues", flush=True)
+    except Exception as e:
+        msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).replace("ERROR: ", "")
+        job["phase"], job["error"] = "error", msg[:300]
+        print(f"[recherche {job['id']}] erreur : {msg[:200]}", flush=True)
+    job["finished"] = time.time()
+
+
+@app.post("/api/research")
+def start_research():
+    if not authed():
+        return jsonify(error="Non connecté"), 401
+    if not GROQ_KEY and not GEMINI_KEY:
+        return jsonify(error="La clé Groq n'est pas configurée."), 500
+    d = request.get_json(force=True, silent=True) or {}
+    q = re.sub(r"\s+", " ", d.get("q") or "").strip()[:400]
+    if len(q) < 3:
+        return jsonify(error="Écris ta question ou ton sujet."), 400
+    cleanup()
+    try:
+        mx = max(5, min(int(d.get("max") or 40), 100))
+        mind = max(0, min(int(d.get("min_dur") or 0), 3600))
+    except (TypeError, ValueError):
+        mx, mind = 40, 0
+    job = {"id": uuid.uuid4().hex[:12], "platform": "research", "source": q, "url": "", "q": q,
+           "lang": d.get("lang") if d.get("lang") in RESEARCH_LANG else "", "max": mx, "min_dur": mind,
+           "phase": "queued", "items": [], "source_name": q, "error": "", "created": time.time(),
+           "step": "", "pct": 2, "results": [], "downloaded": True}
+    with LOCK:
+        JOBS[job["id"]] = job
+    threading.Thread(target=run_research, args=(job,), daemon=True).start()
+    return jsonify(job_id=job["id"])
+
+
+@app.get("/api/research/<jid>")
+def research_status(jid):
+    if not authed():
+        return jsonify(error="Non connecté"), 401
+    j = JOBS.get(jid)
+    if not j or j.get("platform") != "research":
+        return jsonify(error="Recherche introuvable (le serveur a redémarré). Relance-la."), 404
+    return jsonify(phase=j["phase"], error=j["error"], step=j.get("step", ""), pct=j.get("pct", 0), q=j["q"],
+                   results=[{k: v.get(k) for k in ("id", "url", "title", "channel", "duration", "views", "score", "why")}
+                            for v in j.get("results") or []])
+
+
+@app.post("/api/research/<jid>/scripts")
+def research_scripts(jid):
+    """Lance la copie des scripts des vidéos cochées (une tâche Scripts normale : Word, historique, reprise)."""
+    if not authed():
+        return jsonify(error="Non connecté"), 401
+    j = JOBS.get(jid)
+    if not j or j.get("platform") != "research":
+        return jsonify(error="Recherche introuvable (le serveur a redémarré). Relance-la."), 404
+    d = request.get_json(force=True, silent=True) or {}
+    ids = set(d.get("ids") or [])
+    vids = [{"url": v["url"], "title": v["title"]} for v in j.get("results") or [] if v["id"] in ids]
+    if not vids:
+        return jsonify(error="Coche au moins une vidéo."), 400
+    job = {"id": uuid.uuid4().hex[:12], "platform": "youtube", "source": j["q"], "url": "recherche",
+           "limit": len(vids), "sort": "recent", "lang": (d.get("lang") or "").strip()[:5], "phase": "queued",
+           "items": [], "source_name": "Recherche : " + j["q"][:150], "error": "", "created": time.time(),
+           "preset": vids}
     with LOCK:
         JOBS[job["id"]] = job
     threading.Thread(target=run_job, args=(job,), daemon=True).start()
@@ -6620,7 +6777,7 @@ def _keepalive():
     url = (os.environ.get("RENDER_EXTERNAL_URL") or "https://kopi-x5eh.onrender.com").rstrip("/") + "/ping"
     while True:
         time.sleep(240)
-        busy = any(j.get("platform") in ("ebook", "kit", "cover", "social", "media", "audio", "clean", "thumb", "dub", "montage", "clip", "scripts", "youtube", "tiktok", "facebook", "audit") and j.get("phase") in ("queued", "transcribing", "listing", "analyzing", "rendering", "downloading", "working")
+        busy = any(j.get("platform") in ("ebook", "kit", "cover", "social", "media", "research", "audio", "clean", "thumb", "dub", "montage", "clip", "scripts", "youtube", "tiktok", "facebook", "audit") and j.get("phase") in ("queued", "transcribing", "listing", "analyzing", "rendering", "downloading", "working")
                    for j in list(JOBS.values())) or any(j.get("export_state") == "working" for j in list(JOBS.values()))
         # un résultat terminé mais pas encore téléchargé : on reste éveillé jusqu'à 6 h pour ne pas le perdre
         waiting = any(j.get("phase") == "done" and not j.get("downloaded") and j.get("finished")

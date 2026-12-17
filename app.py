@@ -1002,8 +1002,9 @@ def run_research(job):
             job["step"] = f"Recherche sur {'YouTube' if site == 'youtube' else 'TikTok'} {k + 1}/{len(steps)} : « {sq[:60]} »"
             job["pct"] = 5 + 45 * k / len(steps)
             try:
-                for v in (yt_search(sq, 30) if site == "youtube" else
-                          tt_search(sq, 30, log=lambda m: print(f"[recherche {job['id']}] {m}", flush=True))):
+                per = 30 if job["max"] else 60
+                for v in (yt_search(sq, per) if site == "youtube" else
+                          tt_search(sq, per, log=lambda m: print(f"[recherche {job['id']}] {m}", flush=True))):
                     if v["id"] not in seen:
                         seen.add(v["id"])
                         found.append(v)
@@ -1044,19 +1045,23 @@ def run_research(job):
         for i, v in enumerate(pool):
             v["score"], v["why"] = scores.get(i, (5.0, ""))
         ranked = sorted(pool, key=lambda v: (-v["score"], -(v["views"] or 0)))
-        good = [v for v in ranked if v["score"] >= 6]
-        want = min(job["max"], 15)
+        lim = job["max"] or 100000
+        if not job["max"]:  # illimité : toutes les vidéos qui touchent au sujet, des meilleures aux moins bonnes
+            good = [v for v in ranked if v["score"] >= 3] or ranked
+        else:
+            good = [v for v in ranked if v["score"] >= 6]
+        want = min(lim, 15)
         if len(good) < want:  # trop sévère : on complète avec les suivantes les plus proches du sujet
             good += [v for v in ranked if 3 <= v["score"] < 6][:want - len(good)]
         print(f"[recherche {job['id']}] notées : {len(scores)}/{len(pool)}", flush=True)
         # mélange équitable : on garde aussi les meilleures TikTok même si YouTube domine
         yt = [v for v in good if v["site"] == "youtube"]
         tt = [v for v in good if v["site"] == "tiktok"]
-        if yt and tt:
-            nt = min(len(tt), max(job["max"] // 3, job["max"] - len(yt)))
-            keep = sorted(yt[:job["max"] - nt] + tt[:nt], key=lambda v: (-v["score"], -(v["views"] or 0)))
+        if yt and tt and job["max"]:
+            nt = min(len(tt), max(lim // 3, lim - len(yt)))
+            keep = sorted(yt[:lim - nt] + tt[:nt], key=lambda v: (-v["score"], -(v["views"] or 0)))
         else:
-            keep = good[:job["max"]]
+            keep = good[:lim]
         job["results"] = keep
         job["phase"], job["step"], job["pct"] = "done", "", 100
         print(f"[recherche {job['id']}] {len(found)} vidéos trouvées, {len(job['results'])} retenues", flush=True)
@@ -1079,7 +1084,8 @@ def start_research():
         return jsonify(error="Écris ta question ou ton sujet."), 400
     cleanup()
     try:
-        mx = max(5, min(int(d.get("max") or 40), 100))
+        mx = int(d.get("max") if d.get("max") is not None else 40)
+        mx = 0 if mx <= 0 else max(5, min(mx, 1000))   # 0 = illimité
         mind = max(0, min(int(d.get("min_dur") or 0), 3600))
     except (TypeError, ValueError):
         mx, mind = 40, 0

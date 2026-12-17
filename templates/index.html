@@ -1234,7 +1234,7 @@ dt{color:var(--muted);font-weight:700}dd{margin:0}
           <div><label for="rDur">Durée (YouTube)</label>
             <select id="rDur"><option value="0">Toutes</option><option value="480" selected>Plus de 8 min (approfondies)</option><option value="1200">Plus de 20 min</option></select></div>
           <div><label for="rMax">Combien au maximum</label>
-            <select id="rMax"><option value="20">20</option><option value="40" selected>40</option><option value="60">60</option><option value="100">100</option></select></div>
+            <select id="rMax"><option value="20">20</option><option value="40" selected>40</option><option value="60">60</option><option value="100">100</option><option value="200">200</option><option value="0">Illimité (tout ce qui est trouvé)</option></select></div>
         </div>
         <button class="go" id="rGo">Chercher les vidéos →</button>
         <p class="hint">Kopi lance plusieurs recherches sur YouTube et TikTok sur ton sujet, puis l'IA garde seulement les vidéos qui en parlent <b>vraiment, en détail et concrètement</b> (pas le clickbait ni le hors-sujet). Tu coches celles que tu veux, et Kopi récupère tous leurs scripts dans un seul Word, prêt pour un ebook ou un script.</p>
@@ -2716,7 +2716,7 @@ function rPoll(){clearInterval(rTimer);rTimer=setInterval(async()=>{let d;try{co
   if(d.phase!=='done'&&d.phase!=='error'){$('#state').textContent=d.step||'Recherche…';return}
   clearInterval(rTimer);rDone();
   if(d.phase==='error'){$('#state').innerHTML=`<div class="err">${esc(d.error)}</div>`;return}
-  rRes=d.results||[];rRes.filter(v=>v.score>=7).slice(0,25).forEach(v=>rSel.add(v.id));
+  rRes=d.results||[];rRes.filter(v=>v.score>=7).slice(0,+$('#rMax').value?25:1000).forEach(v=>rSel.add(v.id));
   const nY=rRes.filter(v=>v.site!=='tiktok').length,nT=rRes.length-nY;
   $('#resTitle').textContent=`${rRes.length} vidéos sur « ${d.q.slice(0,80)} »`+(nY&&nT?` · ${nY} YouTube, ${nT} TikTok`:'');$('#resBox').hidden=false;rRender();
   $('#state').innerHTML=`<b>${rRes.length} vidéos retenues</b> sur le sujet, classées par l'IA (note /10). Les meilleures sont déjà cochées : ajuste puis clique sur « Récupérer les scripts ».`;

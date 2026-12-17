@@ -156,7 +156,8 @@ def start_warp():
         conf = os.path.join(d, "wireproxy.conf")
         with open(conf, "w") as f:
             f.write(f"WGConfig = {os.path.join(d, 'wgcf-profile.conf')}\n\n[Socks5]\nBindAddress = 127.0.0.1:40000\n")
-        subprocess.Popen(["wireproxy", "-c", conf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        WARP["conf"] = conf
+        WARP["proc"] = subprocess.Popen(["wireproxy", "-c", conf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         px = "socks5://127.0.0.1:40000"
         for _ in range(10):
             time.sleep(3)
@@ -176,6 +177,43 @@ def start_warp():
         print(f"WARP : impossible ({str(e)[:150]})", flush=True)
     finally:
         WARP["ready"].set()
+
+
+def warp_alive():
+    try:
+        t = requests.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=12,
+                         proxies={"https": "socks5h://127.0.0.1:40000"}).text
+        return "warp=" in t
+    except Exception:
+        return False
+
+
+def warp_watchdog():
+    """Toutes les 4 min : si le tunnel YouTube ne répond plus, on le relance (sinon YouTube direct)."""
+    WARP["ready"].wait(300)
+    while True:
+        time.sleep(240)
+        if not WARP.get("conf"):
+            continue
+        if warp_alive():
+            if not WARP["proxy"]:
+                WARP.update(proxy="socks5://127.0.0.1:40000", status="on")
+            continue
+        print("WARP : le tunnel ne répond plus → relance", flush=True)
+        WARP["proxy"] = ""
+        try:
+            if WARP.get("proc"):
+                WARP["proc"].kill()
+            WARP["proc"] = subprocess.Popen(["wireproxy", "-c", WARP["conf"]], stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL)
+            for _ in range(8):
+                time.sleep(3)
+                if warp_alive():
+                    WARP.update(proxy="socks5://127.0.0.1:40000", status="on")
+                    print("WARP : tunnel relancé ✓", flush=True)
+                    break
+        except Exception as e:
+            print(f"WARP : relance impossible ({str(e)[:100]})", flush=True)
 
 
 def yt_selftest():
@@ -224,6 +262,7 @@ def yt_selftest():
 
 threading.Thread(target=_boot, daemon=True).start()
 threading.Thread(target=start_warp, daemon=True).start()
+threading.Thread(target=warp_watchdog, daemon=True).start()
 threading.Thread(target=yt_selftest, daemon=True).start()
 print("Clé Groq :", "trouvée" if GROQ_KEY else "ABSENTE", "| variables :",
       sorted(k for k in os.environ if not k.upper().startswith(("RENDER", "PYTHON", "PATH", "HOME", "LANG", "GPG", "HOSTNAME", "KUBERNETES"))), flush=True)
@@ -868,9 +907,16 @@ RESEARCH_LANG = {"fr": "français", "en": "anglais", "es": "espagnol", "pt": "po
 
 
 def yt_search(q, n=30):
-    o = ydl_opts("youtube", skip_download=True, extract_flat=True)
-    with yt_dlp.YoutubeDL(o) as y:
-        info = y.extract_info(f"ytsearch{n}:{q}", download=False)
+    o = ydl_opts("youtube", skip_download=True, extract_flat=True, socket_timeout=20)
+    try:
+        with yt_dlp.YoutubeDL(o) as y:
+            info = y.extract_info(f"ytsearch{n}:{q}", download=False)
+    except Exception as e:
+        if not (o.get("proxy") and re.search(r"socks|proxy|timed out|connection", str(e), re.I)):
+            raise
+        o.pop("proxy", None)  # tunnel en panne : la recherche YouTube marche aussi en direct
+        with yt_dlp.YoutubeDL(o) as y:
+            info = y.extract_info(f"ytsearch{n}:{q}", download=False)
     out = []
     for e in info.get("entries") or []:
         vid = e.get("id")
@@ -949,6 +995,68 @@ def _web_search_tiktok(q):
     return urls
 
 
+def _gemini_search_tiktok(q, log=print):
+    """Recherche Google (via Gemini « google_search ») de vidéos TikTok sur le sujet → liens de vidéos."""
+    if not GEMINI_KEY:
+        return []
+    urls = []
+    prompt = (f"Fais plusieurs recherches Google pour trouver des vidéos TikTok (site tiktok.com) qui parlent de : "
+              f"« {q} ». Trouve-en le plus possible (au moins 15), de créateurs différents, qui traitent vraiment "
+              "le sujet. Donne uniquement la liste des liens complets des vidéos, au format "
+              "https://www.tiktok.com/@compte/video/123…, un par ligne.")
+    for model in [m for m in GEMINI_TEXT_MODELS][:3]:
+        try:
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              headers={"x-goog-api-key": GEMINI_KEY}, timeout=120,
+                              json={"contents": [{"parts": [{"text": prompt}]}], "tools": [{"google_search": {}}]})
+        except requests.RequestException:
+            continue
+        if r.status_code != 200:
+            log(f"TikTok via Google : {model} refusé ({r.status_code})")
+            continue
+        j = r.json()
+        cand = (j.get("candidates") or [{}])[0]
+        text = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or [])
+        for m in TT_VID_RX.finditer(text):
+            u = f"https://www.tiktok.com/@{m.group(1)}/video/{m.group(2)}"
+            if u not in urls:
+                urls.append(u)
+        # les sources de la recherche Google (liens de redirection → vraie page TikTok)
+        chunks = ((cand.get("groundingMetadata") or {}).get("groundingChunks") or [])
+        for c in chunks[:40]:
+            uri = (c.get("web") or {}).get("uri") or ""
+            if not uri:
+                continue
+            try:
+                rr = requests.get(uri, timeout=12, allow_redirects=False)
+                loc = rr.headers.get("location") or uri
+            except requests.RequestException:
+                continue
+            m = TT_VID_RX.search(loc)
+            if m:
+                u = f"https://www.tiktok.com/@{m.group(1)}/video/{m.group(2)}"
+                if u not in urls:
+                    urls.append(u)
+        if urls:
+            break
+    log(f"TikTok via Google : {len(urls)} liens")
+    return urls
+
+
+def _tt_oembed(u):
+    """Infos d'une vidéo TikTok sans la télécharger (titre, compte, miniature)."""
+    try:
+        r = requests.get("https://www.tiktok.com/oembed", params={"url": u}, timeout=15,
+                         headers={"User-Agent": SOCIAL.UA})
+        o = r.json()
+        m = TT_VID_RX.search(u)
+        return {"id": "tt" + m.group(2), "url": u, "title": (o.get("title") or "")[:200],
+                "channel": "@" + (o.get("author_unique_id") or m.group(1)), "duration": 0, "views": 0, "desc": "",
+                "thumb": o.get("thumbnail_url") or "", "site": "tiktok"}
+    except Exception:
+        return None
+
+
 def tt_search(q, n=30, log=print):
     try:
         res = _tt_api_search(q, n)
@@ -957,11 +1065,18 @@ def tt_search(q, n=30, log=print):
             return res
     except Exception as e:
         log(f"TikTok recherche directe : {str(e)[:100]}")
-    urls = _web_search_tiktok(q)[:n]
-    log(f"TikTok : {len(urls)} liens trouvés par les moteurs de recherche")
+    urls = _gemini_search_tiktok(q, log)
+    if len(urls) < 5:
+        more = _web_search_tiktok(q)
+        log(f"TikTok : {len(more)} liens trouvés par les moteurs de recherche")
+        urls += [u for u in more if u not in urls]
+    urls = urls[:n]
     out = []
 
     def meta(u):
+        o = _tt_oembed(u)
+        if o and o["title"]:
+            return o
         try:
             with yt_dlp.YoutubeDL(ydl_opts("tiktok", skip_download=True)) as y:
                 i = y.extract_info(u, download=False)
@@ -997,7 +1112,7 @@ def run_research(job):
             print(f"[recherche {job['id']}] reformulation : {str(e)[:120]}", flush=True)
         seen, found = set(), []
         steps = ([("youtube", sq) for sq in queries] if "youtube" in job["sites"] else []) + \
-                ([("tiktok", sq) for sq in queries[:4]] if "tiktok" in job["sites"] else [])
+                ([("tiktok", sq) for sq in queries[:2]] if "tiktok" in job["sites"] else [])
         for k, (site, sq) in enumerate(steps):
             job["step"] = f"Recherche sur {'YouTube' if site == 'youtube' else 'TikTok'} {k + 1}/{len(steps)} : « {sq[:60]} »"
             job["pct"] = 5 + 45 * k / len(steps)
@@ -1015,7 +1130,8 @@ def run_research(job):
         if not found:
             raise RuntimeError("YouTube n'a renvoyé aucune vidéo pour ce sujet. Reformule ta question.")
         mind = job["min_dur"]
-        pool = [v for v in found if (v["duration"] or 0) >= (max(mind, 90) if v["site"] == "youtube" else 20)] or found
+        pool = [v for v in found if ((v["duration"] or 0) >= max(mind, 90) if v["site"] == "youtube"
+                                     else not v["duration"] or v["duration"] >= 15)] or found
         # l'IA note chaque vidéo : vraiment sur le sujet ? concrète et détaillée ?
         job["step"], job["pct"] = f"L'IA trie {len(pool)} vidéos (sujet, profondeur, concret)…", 55
         scores = {}

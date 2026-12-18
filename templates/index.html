@@ -2694,7 +2694,7 @@ function rSelUpd(){const n=rSel.size;$('#rSelN').textContent=n?`${n} cochée${n>
 function fmtViews(v){return v>=1e6?(v/1e6).toFixed(1).replace('.0','')+' M':v>=1e3?Math.round(v/1e3)+' k':String(v||0)}
 function rRender(){
   $('#rList').innerHTML=rRes.map(v=>{const tt=v.site==='tiktok';const img=tt?(v.thumb?`/api/research/${rJob}/thumb/${v.id}`:''):`https://i.ytimg.com/vi/${v.id}/mqdefault.jpg`;
-    return `<div class="ritem" data-id="${v.id}"><label class="gpick"><input type="checkbox" aria-label="Cocher"><i></i></label><img src="${img}" alt="" loading="lazy" referrerpolicy="no-referrer" class="${tt?'tt':''}" onerror="this.style.visibility='hidden'"><div><b><span class="site${tt?' tt':''}">${tt?'TikTok':'YouTube'}</span>${esc(v.title||'(sans description)')}</b><small>${esc(v.channel)} · ${v.duration?fmtT(v.duration):'?'} · ${fmtViews(v.views)} vues · <a href="${v.url}" target="_blank" rel="noopener">voir</a></small><div class="why"><span class="sc">${Math.round(v.score)}/10</span>${esc(v.why||'')}</div></div></div>`}).join('');
+    return `<div class="ritem" data-id="${v.id}"><label class="gpick"><input type="checkbox" aria-label="Cocher"><i></i></label><img src="${img}" alt="" loading="lazy" referrerpolicy="no-referrer" class="${tt?'tt':''}" data-alt="${tt&&v.cover?esc(v.cover):''}" onerror="if(this.dataset.alt){this.src=this.dataset.alt;this.dataset.alt=''}else this.style.visibility='hidden'"><div><b><span class="site${tt?' tt':''}">${tt?'TikTok':'YouTube'}</span>${esc(v.title||'(sans description)')}</b><small>${esc(v.channel)} · ${v.duration?fmtT(v.duration):'?'} · ${fmtViews(v.views)} vues · <a href="${v.url}" target="_blank" rel="noopener">voir</a></small><div class="why"><span class="sc">${Math.round(v.score)}/10</span>${esc(v.why||'')}</div></div></div>`}).join('');
   rSelUpd();
 }
 $('#rList').addEventListener('click',e=>{if(e.target.closest('a'))return;const r=e.target.closest('.ritem');if(!r)return;e.preventDefault();const id=r.dataset.id;rSel.has(id)?rSel.delete(id):rSel.add(id);rSelUpd()});
@@ -2706,10 +2706,28 @@ $('#rGo').onclick=async()=>{
   if($('#rGo').classList.contains('busy'))return;
   $('#rGo').classList.add('busy');$('#rGo').textContent='Recherche en cours…';$('#resBox').hidden=true;rRes=[];rSel.clear();
   busy(true);$('#state').textContent='Kopi cherche les vidéos sur ce sujet…';$('#fill').style.width='3%';
-  try{const r=await fetch('/api/research',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q,lang:$('#rLang').value,min_dur:+$('#rDur').value,max:+$('#rMax').value,sites:[$('#rYt').checked&&'youtube',$('#rTt').checked&&'tiktok'].filter(Boolean)})});
+  let tt_items=[];
+  if($('#rTt').checked){$('#state').textContent='Kopi cherche dans la base TikTok…';try{tt_items=await ttBrowserSearch(q,+$('#rMax').value?90:180)}catch(e){tt_items=[]}}
+  try{const r=await fetch('/api/research',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({q,tt_items,lang:$('#rLang').value,min_dur:+$('#rDur').value,max:+$('#rMax').value,sites:[$('#rYt').checked&&'youtube',$('#rTt').checked&&'tiktok'].filter(Boolean)})});
     const d=await r.json();if(!r.ok)throw new Error(d.error||'Erreur');rJob=d.job_id;rPoll()}
   catch(e){rDone();$('#state').innerHTML=`<div class="err">${esc(e.message)}</div>`}
 };
+// Recherche dans la base TikTok faite depuis le téléphone/PC (TikWM bloque les serveurs, pas les vrais appareils)
+async function ttBrowserSearch(q,n){
+  const out=[],seen=new Set();let cursor=0;
+  for(let page=0;page<8&&out.length<n;page++){
+    const ctl=new AbortController();const t=setTimeout(()=>ctl.abort(),15000);let j;
+    try{const r=await fetch('https://www.tikwm.com/api/feed/search',{method:'POST',signal:ctl.signal,body:new URLSearchParams({keywords:q,count:30,cursor,HD:1})});j=await r.json()}
+    catch(e){clearTimeout(t);break}clearTimeout(t);
+    if(!j||j.code!==0){if(j&&/limit/i.test(j.msg||'')){await new Promise(r=>setTimeout(r,1500));page--;continue}break}
+    const d=j.data||{},vids=d.videos||[];
+    for(const v of vids){const id=String(v.video_id||v.id||''),u=(v.author||{}).unique_id||'';if(!id||!u||seen.has(id))continue;seen.add(id);
+      out.push({id,user:u,title:v.title||'',duration:v.duration||0,views:v.play_count||0,cover:v.cover||v.origin_cover||''})}
+    $('#state').textContent=`Kopi cherche dans la base TikTok… ${out.length} vidéos`;
+    if(!d.hasMore||!vids.length)break;cursor=d.cursor||cursor+vids.length;await new Promise(r=>setTimeout(r,1100));
+  }
+  return out;
+}
 function rDone(){$('#rGo').classList.remove('busy');$('#rGo').textContent='Chercher les vidéos →';busy(false)}
 function rPoll(){clearInterval(rTimer);rTimer=setInterval(async()=>{let d;try{const r=await fetch('/api/research/'+rJob);d=await r.json();if(!r.ok)throw new Error(d.error)}catch(e){if(e.message){clearInterval(rTimer);rDone();$('#state').innerHTML=`<div class="err">${esc(e.message)}</div>`}return}
   $('#fill').style.width=Math.max(3,d.pct||0)+'%';

@@ -221,7 +221,7 @@ def yt_selftest():
     WARP["ready"].wait(180)
     time.sleep(3)
     try:
-        n = len(_tikwm_search("afrique", 5, log=lambda m: print("Test TikTok :", m, flush=True)))
+        n = len(_groq_search_tiktok("prière du matin", log=lambda m: print("Test TikTok :", m, flush=True)))
         print(f"Test recherche TikTok : {n} vidéos", flush=True)
     except Exception as e:
         print(f"Test recherche TikTok : échec {str(e)[:150]}", flush=True)
@@ -1062,9 +1062,14 @@ def _tt_oembed(u):
         return None
 
 
+TIKWM = {"blocked_until": 0}
+
+
 def _tikwm_search(q, n=30, log=print):
     """Recherche dans la base TikTok via TikWM (service public utilisé par les outils de téléchargement TikTok)."""
     out, cursor = [], 0
+    if time.time() < TIKWM["blocked_until"]:
+        return []
     px = WARP["proxy"].replace("socks5://", "socks5h://") if WARP["proxy"] else None
     while len(out) < n:
         j = None
@@ -1097,6 +1102,8 @@ def _tikwm_search(q, n=30, log=print):
                 log(f"TikTok (TikWM) injoignable : {str(e)[:80]}")
                 j = None
         if not j or j.get("code") != 0:
+            if j is None and not out:
+                TIKWM["blocked_until"] = time.time() + 1800   # bloqué par Cloudflare : on réessaiera plus tard
             break
         d = j.get("data") or {}
         vids = d.get("videos") or []
@@ -1116,6 +1123,38 @@ def _tikwm_search(q, n=30, log=print):
     return out[:n]
 
 
+def _groq_search_tiktok(q, log=print):
+    """Recherche web de Groq (Compound) limitée à tiktok.com : renvoie des liens de vidéos TikTok."""
+    if not GROQ_KEY:
+        return []
+    urls = []
+    for model in ("groq/compound", "groq/compound-mini"):
+        try:
+            r = requests.post("https://api.groq.com/openai/v1/chat/completions", timeout=90,
+                              headers={"Authorization": f"Bearer {GROQ_KEY}"},
+                              json={"model": model, "max_tokens": 2500,
+                                    "search_settings": {"include_domains": ["tiktok.com", "*.tiktok.com"]},
+                                    "messages": [{"role": "user", "content": (
+                                        f"Cherche sur TikTok le plus possible de vidéos qui parlent de : « {q} ». "
+                                        "Fais plusieurs recherches avec des mots-clés différents. Donne UNIQUEMENT la "
+                                        "liste des liens des vidéos, au format https://www.tiktok.com/@compte/video/ID, "
+                                        "un par ligne, au moins 20 si possible.")}]})
+            if r.status_code != 200:
+                log(f"TikTok via Groq : {model} refusé ({r.status_code}) {r.text[:100]}")
+                continue
+            blob = json.dumps(r.json(), ensure_ascii=False)
+            for m in TT_VID_RX.finditer(blob):
+                u = f"https://www.tiktok.com/@{m.group(1)}/video/{m.group(2)}"
+                if u not in urls:
+                    urls.append(u)
+            log(f"TikTok via Groq ({model}) : {len(urls)} liens")
+            if urls:
+                break
+        except Exception as e:
+            log(f"TikTok via Groq : {str(e)[:100]}")
+    return urls
+
+
 def tt_search(q, n=30, log=print):
     try:
         res = _tikwm_search(q, n, log)
@@ -1131,7 +1170,9 @@ def tt_search(q, n=30, log=print):
             return res
     except Exception as e:
         log(f"TikTok recherche directe : {str(e)[:100]}")
-    urls = _gemini_search_tiktok(q, log)
+    urls = _groq_search_tiktok(q, log)
+    if len(urls) < 5:
+        urls += [u for u in _gemini_search_tiktok(q, log) if u not in urls]
     if len(urls) < 5:
         more = _web_search_tiktok(q)
         log(f"TikTok : {len(more)} liens trouvés par les moteurs de recherche")
@@ -1177,8 +1218,15 @@ def run_research(job):
         except Exception as e:
             print(f"[recherche {job['id']}] reformulation : {str(e)[:120]}", flush=True)
         seen, found = set(), []
+        if "tiktok" in job["sites"] and job.get("tt_pre"):
+            for v in job["tt_pre"]:
+                if v["id"] not in seen:
+                    seen.add(v["id"])
+                    found.append(v)
+            print(f"[recherche {job['id']}] TikTok : {len(found)} vidéos trouvées depuis le navigateur", flush=True)
         steps = ([("youtube", sq) for sq in queries] if "youtube" in job["sites"] else []) + \
-                ([("tiktok", sq) for sq in queries[:4]] if "tiktok" in job["sites"] else [])
+                ([("tiktok", sq) for sq in queries[:(1 if len(job.get("tt_pre") or []) >= 20 else 4)]]
+                 if "tiktok" in job["sites"] else [])
         for k, (site, sq) in enumerate(steps):
             job["step"] = f"Recherche sur {'YouTube' if site == 'youtube' else 'TikTok'} {k + 1}/{len(steps)} : « {sq[:60]} »"
             job["pct"] = 5 + 45 * k / len(steps)
@@ -1277,7 +1325,21 @@ def start_research():
            "lang": d.get("lang") if d.get("lang") in RESEARCH_LANG else "", "max": mx, "min_dur": mind,
            "phase": "queued", "items": [], "source_name": q, "error": "", "created": time.time(),
            "step": "", "pct": 2, "results": [], "downloaded": True,
-           "sites": [x for x in (d.get("sites") or ["youtube", "tiktok"]) if x in ("youtube", "tiktok")] or ["youtube"]}
+           "sites": [x for x in (d.get("sites") or ["youtube", "tiktok"]) if x in ("youtube", "tiktok")] or ["youtube"],
+           "tt_pre": []}
+    for v in (d.get("tt_items") or [])[:600] if isinstance(d.get("tt_items"), list) else []:
+        try:
+            vid, user = str(v.get("id") or ""), str(v.get("user") or "").strip().lstrip("@")
+            if not vid.isdigit() or not re.fullmatch(r"[\w.-]{1,40}", user):
+                continue
+            cover = str(v.get("cover") or "")
+            job["tt_pre"].append({"id": "tt" + vid, "url": f"https://www.tiktok.com/@{user}/video/{vid}",
+                                  "title": str(v.get("title") or "")[:200], "channel": "@" + user,
+                                  "duration": int(v.get("duration") or 0), "views": int(v.get("views") or 0),
+                                  "desc": "", "thumb": cover if cover.startswith("https://") else "",
+                                  "site": "tiktok"})
+        except (TypeError, ValueError):
+            continue
     with LOCK:
         JOBS[job["id"]] = job
     threading.Thread(target=run_research, args=(job,), daemon=True).start()
@@ -1294,7 +1356,8 @@ def research_status(jid):
     return jsonify(phase=j["phase"], error=j["error"], step=j.get("step", ""), pct=j.get("pct", 0), q=j["q"],
                    counts=j.get("counts") or {},
                    results=[{k: v.get(k) for k in ("id", "url", "title", "channel", "duration", "views", "score", "why",
-                                                   "site")} | {"thumb": bool(v.get("thumb"))}
+                                                   "site")} | {"thumb": bool(v.get("thumb")),
+                                                               "cover": v.get("thumb") if v.get("site") == "tiktok" else ""}
                             for v in j.get("results") or []])
 
 

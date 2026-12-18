@@ -220,6 +220,11 @@ def yt_selftest():
     """Diagnostic au démarrage : YouTube donne-t-il encore le son et les sous-titres à ce serveur ?"""
     WARP["ready"].wait(180)
     time.sleep(3)
+    try:
+        n = len(_tikwm_search("afrique", 5, log=lambda m: print("Test TikTok :", m, flush=True)))
+        print(f"Test recherche TikTok : {n} vidéos", flush=True)
+    except Exception as e:
+        print(f"Test recherche TikTok : échec {str(e)[:150]}", flush=True)
     import shutil as _sh
 
     class L:
@@ -1057,7 +1062,55 @@ def _tt_oembed(u):
         return None
 
 
+def _tikwm_search(q, n=30, log=print):
+    """Recherche dans la base TikTok via TikWM (service public utilisé par les outils de téléchargement TikTok)."""
+    out, cursor = [], 0
+    px = WARP["proxy"].replace("socks5://", "socks5h://") if WARP["proxy"] else None
+    while len(out) < n:
+        j = None
+        for proxy in (None, px):
+            try:
+                r = requests.post("https://www.tikwm.com/api/feed/search", timeout=25,
+                                  headers={"User-Agent": SOCIAL.UA, "Accept": "application/json"},
+                                  proxies={"https": proxy, "http": proxy} if proxy else None,
+                                  data={"keywords": q, "count": 30, "cursor": cursor, "HD": 1})
+                j = r.json()
+                if j.get("code") == 0:
+                    break
+                log(f"TikTok (TikWM) : {str(j.get('msg'))[:80]}")
+                if "limit" in str(j.get("msg", "")).lower():
+                    time.sleep(1.5)
+            except Exception as e:
+                log(f"TikTok (TikWM) injoignable : {str(e)[:80]}")
+                j = None
+        if not j or j.get("code") != 0:
+            break
+        d = j.get("data") or {}
+        vids = d.get("videos") or []
+        for v in vids:
+            vid = str(v.get("video_id") or v.get("id") or "")
+            user = ((v.get("author") or {}).get("unique_id") or "").strip()
+            if not vid or not user:
+                continue
+            out.append({"id": "tt" + vid, "url": f"https://www.tiktok.com/@{user}/video/{vid}",
+                        "title": (v.get("title") or "")[:200], "channel": "@" + user,
+                        "duration": v.get("duration") or 0, "views": v.get("play_count") or 0, "desc": "",
+                        "thumb": v.get("cover") or v.get("origin_cover") or "", "site": "tiktok"})
+        if not d.get("hasMore") or not vids:
+            break
+        cursor = d.get("cursor") or (cursor + len(vids))
+        time.sleep(1.2)  # TikWM : une requête par seconde
+    return out[:n]
+
+
 def tt_search(q, n=30, log=print):
+    try:
+        res = _tikwm_search(q, n, log)
+        if res:
+            log(f"TikTok : {len(res)} vidéos (base TikTok)")
+            return res
+    except Exception as e:
+        log(f"TikTok (TikWM) : {str(e)[:100]}")
     try:
         res = _tt_api_search(q, n)
         if res:
@@ -1112,7 +1165,7 @@ def run_research(job):
             print(f"[recherche {job['id']}] reformulation : {str(e)[:120]}", flush=True)
         seen, found = set(), []
         steps = ([("youtube", sq) for sq in queries] if "youtube" in job["sites"] else []) + \
-                ([("tiktok", sq) for sq in queries[:2]] if "tiktok" in job["sites"] else [])
+                ([("tiktok", sq) for sq in queries[:4]] if "tiktok" in job["sites"] else [])
         for k, (site, sq) in enumerate(steps):
             job["step"] = f"Recherche sur {'YouTube' if site == 'youtube' else 'TikTok'} {k + 1}/{len(steps)} : « {sq[:60]} »"
             job["pct"] = 5 + 45 * k / len(steps)
@@ -1128,7 +1181,9 @@ def run_research(job):
         job["counts"] = {x: sum(1 for v in found if v["site"] == x) for x in ("youtube", "tiktok")}
         print(f"[recherche {job['id']}] trouvées : {job['counts']}", flush=True)
         if not found:
-            raise RuntimeError("YouTube n'a renvoyé aucune vidéo pour ce sujet. Reformule ta question.")
+            names = " ni ".join({"youtube": "YouTube", "tiktok": "TikTok"}[x] for x in job["sites"])
+            raise RuntimeError(f"{names} n'a renvoyé aucune vidéo pour ce sujet. Reformule ta question ou réessaie "
+                               "dans un instant.")
         mind = job["min_dur"]
         pool = [v for v in found if ((v["duration"] or 0) >= max(mind, 90) if v["site"] == "youtube"
                                      else not v["duration"] or v["duration"] >= 15)] or found

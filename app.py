@@ -1068,13 +1068,26 @@ def _tikwm_search(q, n=30, log=print):
     px = WARP["proxy"].replace("socks5://", "socks5h://") if WARP["proxy"] else None
     while len(out) < n:
         j = None
-        for proxy in (None, px):
+        params = {"keywords": q, "count": 30, "cursor": cursor, "HD": 1}
+        tries = [(host, meth, proxy) for proxy in (None, px) for host in ("www.tikwm.com", "tikwm.com")
+                 for meth in ("post", "get")]
+        for host, meth, proxy in tries:
             try:
-                r = requests.post("https://www.tikwm.com/api/feed/search", timeout=25,
-                                  headers={"User-Agent": SOCIAL.UA, "Accept": "application/json"},
-                                  proxies={"https": proxy, "http": proxy} if proxy else None,
-                                  data={"keywords": q, "count": 30, "cursor": cursor, "HD": 1})
-                j = r.json()
+                kw = dict(timeout=20, proxies={"https": proxy, "http": proxy} if proxy else None,
+                          headers={"User-Agent": SOCIAL.UA, "Accept": "application/json, text/plain, */*",
+                                   "Referer": f"https://{host}/", "Origin": f"https://{host}",
+                                   "X-Requested-With": "XMLHttpRequest"})
+                if meth == "post":
+                    r = requests.post(f"https://{host}/api/feed/search", data=params, **kw)
+                else:
+                    r = requests.get(f"https://{host}/api/feed/search", params=params, **kw)
+                try:
+                    j = r.json()
+                except Exception:
+                    log(f"TikTok (TikWM {host} {meth}{' warp' if proxy else ''}) : HTTP {r.status_code} "
+                        f"{r.text[:120]!r}")
+                    j = None
+                    continue
                 if j.get("code") == 0:
                     break
                 log(f"TikTok (TikWM) : {str(j.get('msg'))[:80]}")

@@ -614,7 +614,9 @@ def groq_transcribe(path, lang):
                 wait = float(wait)
             except (TypeError, ValueError):
                 wait = 15 * (attempt + 1)
-            time.sleep(min(max(wait, 3), 300))
+            wait = min(max(wait, 3), 300)
+            print(f"   Groq transcription : limite atteinte ({r.status_code}), attente {int(wait)} s", flush=True)
+            time.sleep(wait)
             continue
         if r.status_code == 401:
             raise RuntimeError("Clé Groq invalide.")
@@ -622,12 +624,38 @@ def groq_transcribe(path, lang):
     raise RuntimeError("Limite Groq atteinte, réessaie plus tard.")
 
 
-def transcribe_audio(platform, url, lang, tmp):
-    opts = ydl_opts(platform, format="bestaudio/worst[ext=mp4]/worst/best",
-                    outtmpl=os.path.join(tmp, "media.%(ext)s"))
-    with yt_dlp.YoutubeDL(opts) as y:
-        y.extract_info(url, download=True)
-    media = [p for p in glob.glob(os.path.join(tmp, "media.*")) if not p.endswith(".part")]
+def free_memory():
+    """Rend la mémoire au système entre deux vidéos (serveur gratuit : 512 Mo)."""
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def transcribe_audio(platform, url, lang, tmp, info=None):
+    media = []
+    if info and info.get("formats"):
+        # on réutilise la lecture déjà faite : pas de 2e passage par le moteur JS de YouTube (gros consommateur de mémoire)
+        try:
+            opts = ydl_opts(platform, format="worstaudio[abr>=40]/worstaudio/bestaudio/worst[ext=mp4]/worst",
+                            outtmpl=os.path.join(tmp, "media.%(ext)s"))
+            with _YDL(opts) as y:
+                y.process_ie_result(dict(info), download=True)
+            media = [p for p in glob.glob(os.path.join(tmp, "media.*")) if not p.endswith(".part")]
+        except Exception as e:
+            print(f"   audio direct impossible ({str(e)[:120]}) → nouvelle lecture", flush=True)
+            for p in glob.glob(os.path.join(tmp, "media.*")):
+                os.remove(p)
+            media = []
+    if not media:
+        opts = ydl_opts(platform, format="worstaudio[abr>=40]/bestaudio/worst[ext=mp4]/worst/best",
+                        outtmpl=os.path.join(tmp, "media.%(ext)s"))
+        with yt_dlp.YoutubeDL(opts) as y:
+            y.extract_info(url, download=True)
+        media = [p for p in glob.glob(os.path.join(tmp, "media.*")) if not p.endswith(".part")]
     if not media:
         raise RuntimeError("Téléchargement de l'audio impossible.")
     # audio mono 16 kHz très léger, découpé en morceaux de 20 min
@@ -638,6 +666,50 @@ def transcribe_audio(platform, url, lang, tmp):
     if not parts:
         raise RuntimeError("Cette vidéo n'a pas de son.")
     return " ".join(t for t in (groq_transcribe(p, lang) for p in parts) if t).strip()
+
+
+def yt_transcript(url, lang=""):
+    """Sous-titres YouTube lus directement (sans le moteur JS ni téléchargement du son) : rapide et léger.
+    Renvoie (texte, méthode) ou ("", "")."""
+    m = re.search(r"(?:v=|shorts/|live/|embed/|youtu\.be/)([A-Za-z0-9_-]{11})", url or "")
+    if not m:
+        return "", ""
+    try:
+        from youtube_transcript_api import YouTubeTranscriptApi
+    except Exception:
+        return "", ""
+    vid = m.group(1)
+    for proxy in ([WARP["proxy"].replace("socks5://", "socks5h://")] if WARP.get("proxy") else []) + [None]:
+        try:
+            sess = requests.Session()
+            sess.headers.update({"User-Agent": SOCIAL.UA, "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.6"})
+            if proxy:
+                sess.proxies = {"http": proxy, "https": proxy}
+            tl = list(YouTubeTranscriptApi(http_client=sess).list(vid))
+            if not tl:
+                return "", ""
+            gen = [t for t in tl if t.is_generated]
+            man = [t for t in tl if not t.is_generated]
+            spoken = gen[0].language_code.split("-")[0] if gen else ""
+            want = lang or spoken
+            pick = None
+            if want:  # jamais une traduction : la langue parlée (ou celle demandée)
+                pick = next((t for t in man if t.language_code.split("-")[0] == want), None) or \
+                       next((t for t in gen if t.language_code.split("-")[0] == want), None)
+            if not pick:
+                pick = (gen or man)[0] if not lang else None
+            if not pick:
+                return "", ""
+            text = " ".join(x.text.replace("\n", " ") for x in pick.fetch())
+            text = re.sub(r"\[(?:Musique|Music|Applaudissements|Applause|Rires|Laughter)\]", " ", text, flags=re.I)
+            text = re.sub(r"\s+", " ", text).strip()
+            if len(text) >= 20:
+                return text, "sous-titres"
+            return "", ""
+        except Exception as e:
+            print(f"   sous-titres directs {vid}{' (tunnel)' if proxy else ''} : {type(e).__name__} {str(e)[:90]}",
+                  flush=True)
+    return "", ""
 
 
 def is_bot_block(msg):
@@ -658,8 +730,17 @@ def process_item(job, item):
         item["status"], item["msg"] = "error", job["block_msg"]
         return
     item["status"] = "working"
+    crash = item.get("crash", 0)
+    if job.get("persist"):  # si le serveur tombe sur cette vidéo, la reprise le saura
+        ST.save_item(job, item | {"msg": f"crash:{crash}"})
     tmp = tempfile.mkdtemp(dir=BASE)
+    info = None
     try:
+        if P == "youtube":
+            text, how = yt_transcript(item["url"], job["lang"])
+            if text:
+                item["text"], item["status"], item["msg"], item["method"] = text, "done", "", how
+                return
         with yt_dlp.YoutubeDL(ydl_opts(P, skip_download=True)) as y:
             info = y.extract_info(item["url"], download=False)
             item["title"] = info.get("title") or info.get("description") or item["title"]
@@ -676,7 +757,7 @@ def process_item(job, item):
             if not GROQ_KEY:
                 raise RuntimeError("Pas de sous-titres et aucune clé Groq configurée.")
             item["msg"] = "Transcription IA…"
-            text = transcribe_audio(P, item["url"], job["lang"], tmp)
+            text = transcribe_audio(P, item["url"], job["lang"], tmp, info)
             item["method"] = "IA"
         if not text:
             item["status"], item["msg"] = "empty", "Aucune parole détectée"
@@ -699,8 +780,10 @@ def process_item(job, item):
         item["status"], item["msg"] = "error", msg[:200]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        info = None
         if job.get("persist"):
             ST.save_item(job, item)
+        free_memory()
 
 
 def paragraphs(text, n=4):
@@ -820,7 +903,16 @@ def resume_unfinished():
                   "msg": it.get("msg") or "", "method": it.get("method") or "", "text": it.get("text") or ""}
                  for it in ST.items(r["id"])]
         for it in items:
-            if it["status"] in ("working", "error"):
+            if it["status"] == "working":  # le serveur est tombé pendant cette vidéo
+                m = re.match(r"crash:(\d+)", it["msg"] or "")
+                it["crash"] = (int(m.group(1)) if m else 0) + 1
+                if it["crash"] >= 2:
+                    it["status"], it["msg"] = "error", ("Vidéo trop lourde pour le serveur gratuit "
+                                                        "(il a manqué de mémoire deux fois) : ignorée.")
+                    ST.save_item({"id": r["id"], "items": []}, it)
+                    continue
+                it["status"], it["msg"] = "pending", ""
+            elif it["status"] == "error":
                 it["status"], it["msg"] = "pending", ""
         job = {"id": r["id"], "platform": r["platform"], "source": r["source"], "url": r["url"],
                "limit": prm.get("limit", 0), "sort": prm.get("sort", "recent"), "lang": prm.get("lang", ""),

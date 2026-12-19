@@ -221,10 +221,10 @@ def yt_selftest():
     WARP["ready"].wait(180)
     time.sleep(3)
     try:
-        n = len(_groq_search_tiktok("prière du matin", log=lambda m: print("Test TikTok :", m, flush=True)))
-        print(f"Test recherche TikTok : {n} vidéos", flush=True)
+        t, _ = yt_transcript("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+        print(f"Test sous-titres directs YouTube : {len(t)} caractères « {t[:60]} »", flush=True)
     except Exception as e:
-        print(f"Test recherche TikTok : échec {str(e)[:150]}", flush=True)
+        print(f"Test sous-titres directs YouTube : échec {str(e)[:150]}", flush=True)
     import shutil as _sh
 
     class L:

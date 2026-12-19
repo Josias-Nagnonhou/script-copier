@@ -597,30 +597,84 @@ def pick_caption(info, lang):
     return None
 
 
-def groq_transcribe(path, lang):
-    data = {"model": GROQ_MODEL, "response_format": "text", "temperature": "0"}
+GROQ_STT = {"blocked": {}}   # modèle Whisper -> heure jusqu'à laquelle Groq le refuse (quota gratuit)
+
+
+def gemini_transcribe(path, lang):
+    """Transcription de secours par Gemini quand les deux Whisper de Groq sont au maximum."""
+    if not GEMINI_KEY or os.path.getsize(path) > 18 * 1024 * 1024:
+        return None
+    import base64 as _b64
+    with open(path, "rb") as f:
+        data = _b64.b64encode(f.read()).decode()
+    prompt = ("Transcris mot pour mot tout ce qui est dit dans cet audio, dans la langue parlée"
+              + (f" ({lang})" if lang else "") + ". Ne traduis pas, ne résume pas, n'ajoute aucun commentaire : "
+              "seulement le texte prononcé, avec la ponctuation.")
+    for model in GEMINI_TEXT_MODELS:
+        try:
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                              params={"key": GEMINI_KEY}, timeout=300,
+                              json={"contents": [{"parts": [{"text": prompt},
+                                                            {"inline_data": {"mime_type": "audio/mp3", "data": data}}]}],
+                                    "generationConfig": {"temperature": 0, "maxOutputTokens": 30000}})
+            if r.status_code != 200:
+                print(f"   Gemini transcription : {model} refusé ({r.status_code})", flush=True)
+                continue
+            parts = ((r.json().get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+            text = " ".join(p.get("text", "") for p in parts).strip()
+            if text:
+                print(f"   transcription faite par Gemini ({model})", flush=True)
+                return text
+        except Exception as e:
+            print(f"   Gemini transcription : {str(e)[:100]}", flush=True)
+    return None
+
+
+def _groq_stt_once(path, lang, model):
+    data = {"model": model, "response_format": "text", "temperature": "0"}
     if lang:
         data["language"] = lang
-    for attempt in range(14):
-        with open(path, "rb") as f:
-            r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions",
-                              headers={"Authorization": f"Bearer {GROQ_KEY}"},
-                              data=data, files={"file": (os.path.basename(path), f)}, timeout=300)
-        if r.status_code == 200:
-            return r.text.strip()
-        if r.status_code in (429, 500, 502, 503):
-            wait = r.headers.get("retry-after")
-            try:
-                wait = float(wait)
-            except (TypeError, ValueError):
-                wait = 15 * (attempt + 1)
-            wait = min(max(wait, 3), 300)
-            print(f"   Groq transcription : limite atteinte ({r.status_code}), attente {int(wait)} s", flush=True)
-            time.sleep(wait)
-            continue
-        if r.status_code == 401:
-            raise RuntimeError("Clé Groq invalide.")
-        raise RuntimeError(f"Groq a répondu {r.status_code} : {r.text[:150]}")
+    with open(path, "rb") as f:
+        r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                          headers={"Authorization": f"Bearer {GROQ_KEY}"},
+                          data=data, files={"file": (os.path.basename(path), f)}, timeout=300)
+    return r
+
+
+def groq_transcribe(path, lang):
+    models = [GROQ_MODEL] + [m for m in ("whisper-large-v3-turbo", "whisper-large-v3") if m != GROQ_MODEL]
+    for attempt in range(30):
+        waits = []
+        for model in models:  # chaque modèle Whisper a son propre quota : on passe à l'autre au lieu d'attendre
+            until = GROQ_STT["blocked"].get(model, 0)
+            if time.time() < until:
+                waits.append(until - time.time())
+                continue
+            r = _groq_stt_once(path, lang, model)
+            if r.status_code == 200:
+                return r.text.strip()
+            if r.status_code in (429, 500, 502, 503):
+                try:
+                    w = float(r.headers.get("retry-after"))
+                except (TypeError, ValueError):
+                    w = 30
+                w = min(max(w, 5), 1800)
+                GROQ_STT["blocked"][model] = time.time() + w
+                print(f"   Groq {model} : limite atteinte, libre dans {int(w)} s", flush=True)
+                waits.append(w)
+                continue
+            if r.status_code == 401:
+                raise RuntimeError("Clé Groq invalide.")
+            if r.status_code == 404 and model != GROQ_MODEL:
+                models.remove(model)
+                continue
+            raise RuntimeError(f"Groq a répondu {r.status_code} : {r.text[:150]}")
+        text = gemini_transcribe(path, lang)
+        if text:
+            return text
+        w = min(waits or [30])
+        print(f"   transcription : tous les quotas gratuits sont pris, attente {int(min(w, 120))} s", flush=True)
+        time.sleep(min(max(w, 3), 120))
     raise RuntimeError("Limite Groq atteinte, réessaie plus tard.")
 
 
@@ -659,7 +713,9 @@ def transcribe_audio(platform, url, lang, tmp, info=None):
     if not media:
         raise RuntimeError("Téléchargement de l'audio impossible.")
     # audio mono 16 kHz très léger, découpé en morceaux de 20 min
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", media[0], "-vn", "-ac", "1", "-ar", "16000",
+    # son accéléré ×1,4 : la parole reste très claire pour l'IA et le quota gratuit dure 40 % plus longtemps
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", media[0], "-vn", "-af", "atempo=1.4",
+                    "-ac", "1", "-ar", "16000",
                     "-b:a", "32k", "-f", "segment", "-segment_time", "1200",
                     os.path.join(tmp, "part_%03d.mp3")], check=True)
     parts = sorted(glob.glob(os.path.join(tmp, "part_*.mp3")))

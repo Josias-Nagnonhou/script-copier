@@ -679,10 +679,21 @@ def yt_transcript(url, lang=""):
     except Exception:
         return "", ""
     vid = m.group(1)
-    for proxy in ([WARP["proxy"].replace("socks5://", "socks5h://")] if WARP.get("proxy") else []) + [None]:
+    if time.time() < YTT_OFF["until"]:
+        return "", ""
+    proxies = ([WARP["proxy"].replace("socks5://", "socks5h://")] if WARP.get("proxy") else []) + [None]
+    for proxy in proxies:
         try:
             sess = requests.Session()
             sess.headers.update({"User-Agent": SOCIAL.UA, "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.6"})
+            if COOKIES.get("YT_COOKIES") and os.path.exists(COOKIES["YT_COOKIES"]):
+                import http.cookiejar
+                cj = http.cookiejar.MozillaCookieJar(COOKIES["YT_COOKIES"])
+                try:
+                    cj.load(ignore_discard=True, ignore_expires=True)
+                    sess.cookies = cj
+                except Exception:
+                    pass
             if proxy:
                 sess.proxies = {"http": proxy, "https": proxy}
             tl = list(YouTubeTranscriptApi(http_client=sess).list(vid))
@@ -709,7 +720,14 @@ def yt_transcript(url, lang=""):
         except Exception as e:
             print(f"   sous-titres directs {vid}{' (tunnel)' if proxy else ''} : {type(e).__name__} {str(e)[:90]}",
                   flush=True)
+            if type(e).__name__ not in ("IpBlocked", "RequestBlocked"):
+                return "", ""   # vidéo sans sous-titres : inutile d'essayer une autre route
+            if proxy is None:
+                YTT_OFF["until"] = time.time() + 900   # YouTube bloque : on passe par le son pendant 15 min
     return "", ""
+
+
+YTT_OFF = {"until": 0}
 
 
 def is_bot_block(msg):

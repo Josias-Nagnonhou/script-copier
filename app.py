@@ -265,13 +265,20 @@ def start_warp():
         WARP["conf"] = conf
         WARP["proc"] = subprocess.Popen(["wireproxy", "-c", conf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         px = "socks5://127.0.0.1:40000"
-        for _ in range(20):
+        for k in range(20):
             time.sleep(3)
+            if k and k % 5 == 0:  # wireproxy reste parfois bloqué au premier lancement : on le relance
+                try:
+                    WARP["proc"].kill()
+                except Exception:
+                    pass
+                WARP["proc"] = subprocess.Popen(["wireproxy", "-c", conf], stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL)
             try:
                 t = requests.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=15,
                                  proxies={"https": "socks5h://127.0.0.1:40000"}).text
                 if "warp=on" in t or "warp=plus" in t:
-                    WARP.update(proxy=px, status="on")
+                    WARP.update(proxy=px, status="on", tested=True)
                     print("WARP : tunnel actif ✓ (YouTube passe par Cloudflare)", flush=True)
                     return
             except Exception:
@@ -298,7 +305,7 @@ def warp_watchdog():
     """Toutes les 4 min : si le tunnel YouTube ne répond plus, on le relance (sinon YouTube direct)."""
     WARP["ready"].wait(300)
     while True:
-        time.sleep(240)
+        time.sleep(60)
         if not WARP.get("conf"):
             # l'inscription Cloudflare a échoué au démarrage (refus passager) : on réessaie toutes les 4 min
             if WARP.get("status") in ("erreur", "off") and not WARP.get("retrying") \
@@ -315,6 +322,9 @@ def warp_watchdog():
             if not WARP["proxy"]:
                 WARP.update(proxy="socks5://127.0.0.1:40000", status="on")
                 print("WARP : tunnel actif ✓ (a fini par répondre)", flush=True)
+                if not WARP.get("tested"):
+                    WARP["tested"] = True
+                    threading.Thread(target=yt_selftest, daemon=True).start()
             continue
         print("WARP : le tunnel ne répond plus → relance", flush=True)
         WARP["proxy"] = ""

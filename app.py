@@ -229,12 +229,15 @@ def start_warp():
         d = os.path.join(tempfile.gettempdir(), "warp")
         os.makedirs(d, exist_ok=True)
         for attempt in range(3):
+            reg = None
             if not os.path.exists(os.path.join(d, "wgcf-account.toml")):
-                subprocess.run(["wgcf", "register", "--accept-tos"], cwd=d, capture_output=True, timeout=90)
+                reg = subprocess.run(["wgcf", "register", "--accept-tos"], cwd=d, capture_output=True, text=True,
+                                     timeout=90)
             r = subprocess.run(["wgcf", "generate"], cwd=d, capture_output=True, text=True, timeout=90)
             if os.path.exists(os.path.join(d, "wgcf-profile.conf")):
                 break
-            print(f"WARP : inscription impossible (essai {attempt + 1}) {(r.stderr or '')[-160:]}", flush=True)
+            why = ((reg.stderr or reg.stdout or "") if reg else (r.stderr or "")).strip().replace("\n", " | ")
+            print(f"WARP : inscription impossible (essai {attempt + 1}) {why[-220:]}", flush=True)
             for f in glob.glob(os.path.join(d, "wgcf-*")):
                 os.remove(f)
             time.sleep(10)
@@ -283,6 +286,14 @@ def warp_watchdog():
     while True:
         time.sleep(240)
         if not WARP.get("conf"):
+            # l'inscription Cloudflare a échoué au démarrage (refus passager) : on réessaie toutes les 4 min
+            if WARP.get("status") in ("erreur", "off") and not WARP.get("retrying"):
+                WARP["retrying"] = True
+                try:
+                    print("WARP : nouvel essai d'inscription…", flush=True)
+                    start_warp()
+                finally:
+                    WARP["retrying"] = False
             continue
         if warp_alive():
             if not WARP["proxy"]:

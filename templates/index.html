@@ -1479,7 +1479,7 @@ async function ctTick(){
   if(d.phase!=='analyzing'){ob.classList.remove('busy');ob.textContent='Afficher la vidéo →'}
   if(d.title)$('#ctMeta').innerHTML=`<b>${esc(d.title)}</b>${d.channel?' · '+esc(d.channel):''}${d.duration?' · '+ctFmt(d.duration):''}${d.max_h?' · jusqu\'à '+(d.max_h>=2160?'4K':d.max_h+'p'):''}`;
   if(d.duration)$('#ctTot').textContent=' / '+ctFmt(d.duration);
-  if(d.phase==='analyzing'){ctState('Kopi lit la vidéo sur YouTube…');return}
+  if(d.phase==='analyzing'){ctState(esc(d.step||'Kopi lit la vidéo sur YouTube…')+'<br><small>Si le serveur vient de se réveiller, ça peut prendre jusqu\'à 2 minutes.</small>');return}
   if(d.phase==='error'){clearInterval(ctTimer);go.classList.remove('busy');go.textContent='Télécharger cette séquence →';ctState(`<div class="err">${esc(d.error||'Erreur')}</div>`);return}
   if(d.phase==='ready'){clearInterval(ctTimer);ctCheck();ctState('Vidéo prête. Choisis le début et la fin, puis clique « Télécharger cette séquence ».');return}
   if(d.phase==='downloading'){go.classList.add('busy');go.textContent='Kopi prépare ta séquence…';$('#ctBar').classList.add('live');$('#ctFill').style.width=(d.pct||5)+'%';

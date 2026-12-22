@@ -571,8 +571,17 @@ def ydl_opts(platform, **extra):
                       "instagram": "IG_COOKIES"}.get(platform, ""))
     if ck:
         o["cookiefile"] = ck
-    if platform == "youtube" and WARP["proxy"]:
-        o["proxy"] = WARP["proxy"]
+    if platform == "youtube":
+        if not WARP["ready"].is_set():  # le serveur vient de démarrer : on attend le tunnel (YouTube bloque le direct)
+            WARP["ready"].wait(120)
+        if not WARP["proxy"] and WARP.get("conf"):
+            for _ in range(12):   # tunnel en cours de relance : on lui laisse une minute
+                if WARP["proxy"] or warp_alive():
+                    WARP.update(proxy="socks5://127.0.0.1:40000", status="on")
+                    break
+                time.sleep(5)
+        if WARP["proxy"]:
+            o["proxy"] = WARP["proxy"]
     o.update(extra)
     return o
 
@@ -7608,8 +7617,29 @@ def parse_ts(v):
 
 def run_cut_probe(job):
     try:
-        with yt_dlp.YoutubeDL(ydl_opts("youtube", skip_download=True)) as y:
-            info = y.extract_info(job["url"], download=False)
+        info = None
+        for attempt in range(3):
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts("youtube", skip_download=True)) as y:
+                    info = y.extract_info(job["url"], download=False)
+                if [f for f in info.get("formats") or [] if f.get("vcodec") not in (None, "none")]:
+                    break
+                raise RuntimeError("YouTube n'a donné aucun format vidéo")
+            except Exception as e:
+                print(f"[extrait {job['id']}] essai {attempt + 1} : {str(e)[:150]}", flush=True)
+                if attempt == 2:
+                    raise
+                job["step"] = "YouTube fait des difficultés, Kopi réessaie…"
+                time.sleep(20)
+                if WARP.get("conf") and not warp_alive():   # on relance le tunnel avant de réessayer
+                    try:
+                        WARP["proc"].kill()
+                    except Exception:
+                        pass
+                    WARP["proxy"] = ""
+                    WARP["proc"] = subprocess.Popen(["wireproxy", "-c", WARP["conf"]],
+                                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    time.sleep(6)
         fm = [f for f in info.get("formats") or [] if f.get("vcodec") not in (None, "none")]
         job.update(title=info.get("title") or "Vidéo YouTube", duration=int(info.get("duration") or 0),
                    channel=info.get("channel") or info.get("uploader") or "",
@@ -7618,9 +7648,8 @@ def run_cut_probe(job):
                    phase="ready")
         print(f"[extrait {job['id']}] « {job['title'][:60]} » {job['duration']} s, jusqu'à {job['max_h']}p", flush=True)
     except Exception as e:
-        job["phase"], job["error"] = "error", ("YouTube refuse de donner cette vidéo pour l'instant. Réessaie dans "
-                                                "une minute." if "403" in str(e) or "Sign in" in str(e)
-                                                else "Lecture impossible : " + str(e)[:160])
+        job["phase"], job["error"] = "error", ("YouTube bloque le serveur de Kopi pour le moment. Réessaie dans "
+                                                "quelques minutes.")
         print(f"[extrait {job['id']}] lecture impossible : {str(e)[:200]}", flush=True)
 
 

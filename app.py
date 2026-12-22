@@ -359,15 +359,19 @@ def yt_selftest():
 
         def error(self, m):
             self.msgs.append(m)
-    for cookies in ((True,) if COOKIES.get("YT_COOKIES") else (False,)):
+    variants = ([(True, None)] if COOKIES.get("YT_COOKIES") else []) + \
+        [(False, None), (False, ["android_vr"]), (False, ["tv", "tv_simply"])]
+    for cookies, clients in variants:
         lg = L()
         o = {"quiet": True, "skip_download": True, "ignore_no_formats_error": True, "logger": lg, "verbose": True}
         if WARP["proxy"]:
             o["proxy"] = WARP["proxy"]
-        if cookies and COOKIES.get("YT_COOKIES"):
+        if cookies:
             o["cookiefile"] = COOKIES["YT_COOKIES"]
-        elif cookies:
-            continue
+        if clients:
+            o["extractor_args"] = {"youtube": {"player_client": clients}}
+        print(f"Test YouTube variante : {'cookies' if cookies else 'sans cookies'} {clients or 'défaut'} "
+              f"{'tunnel' if WARP['proxy'] else 'direct'}", flush=True)
         try:
             with YT_SEM, _YDL(o) as y:
                 info = y.extract_info("https://www.youtube.com/watch?v=jNQXAC9IVRw", download=False)
@@ -378,7 +382,7 @@ def yt_selftest():
                   f"yt-dlp {yt_dlp.version.__version__}", flush=True)
         except Exception as e:
             print(f"Test YouTube ({'avec' if cookies else 'sans'} cookies) : échec {str(e)[:200]}", flush=True)
-        for m in lg.msgs[:8]:
+        for m in [x for x in lg.msgs if "ERROR" in x or "error" in x.lower() or "Sign in" in x][:3]:
             print("   yt-dlp » " + re.sub(r"\s+", " ", m)[:260], flush=True)
 
 

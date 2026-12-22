@@ -106,6 +106,29 @@ class Store:
             cols = [c[0] for c in cur.description or []]
             return [dict(zip(cols, row)) for row in cur.fetchall()]
 
+    def done_texts(self, urls):
+        """Scripts déjà faits (dans n'importe quelle copie précédente) pour ces liens : {url: (titre, texte)}."""
+        out = {}
+        urls = [u for u in dict.fromkeys(urls) if u]
+        for k in range(0, len(urls), 40):
+            chunk = urls[k:k + 40]
+            try:
+                rows = self.query("SELECT url, title, text FROM items WHERE status='done' AND url IN ("
+                                  + ",".join("?" * len(chunk)) + ")", chunk)
+            except Exception:
+                continue
+            for r in rows:
+                if r.get("text") and len(r["text"]) >= 20:
+                    out[r["url"]] = (r.get("title") or "", r["text"])
+        return out
+
+    def flush(self, timeout=30):
+        """Attend que les écritures en file soient faites."""
+        t = time.time()
+        while not self.q.empty() and time.time() - t < timeout:
+            time.sleep(0.1)
+        time.sleep(0.3)
+
     def write(self, sql, params=()):
         """Écriture en arrière-plan (ne bloque jamais la tâche)."""
         self.q.put((sql, list(params)))

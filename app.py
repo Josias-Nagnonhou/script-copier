@@ -89,7 +89,27 @@ def _cf_check():
     global CF_ACCOUNT
     if not CF_TOKEN:
         return
+    m = re.search(r"(?<![0-9a-fA-F])([0-9a-fA-F]{32})(?![0-9a-fA-F])", CF_ACCOUNT or "")
+    if m and not re.fullmatch(r"[0-9a-f]{32}", CF_ACCOUNT or ""):  # l'ID est dedans, entouré d'autre chose
+        CF_ACCOUNT = m.group(1).lower()
+        print("Cloudflare : Account ID extrait de la valeur collée", flush=True)
     if not re.fullmatch(r"[0-9a-f]{32}", CF_ACCOUNT or ""):  # mauvais Account ID : on le récupère avec le jeton
+        for path in ("accounts", "memberships"):
+            try:
+                r = requests.get(f"https://api.cloudflare.com/client/v4/{path}",
+                                 headers={"Authorization": f"Bearer {CF_TOKEN}"}, timeout=20)
+                res = r.json().get("result") or []
+                ids = [(a.get("account") or {}).get("id") if path == "memberships" else a.get("id") for a in res]
+                ids = [i for i in ids if i]
+                if ids:
+                    CF_ACCOUNT = ids[0]
+                    print(f"Cloudflare : Account ID retrouvé automatiquement ({path})", flush=True)
+                    break
+            except Exception:
+                pass
+        shape = "".join("h" if c in "0123456789abcdef" else "A" if c.isalnum() else c for c in (CF_ACCOUNT or ""))[:60]
+        print(f"Cloudflare : forme de la valeur Account = {shape}", flush=True)
+    if False:
         try:
             r = requests.get("https://api.cloudflare.com/client/v4/accounts",
                              headers={"Authorization": f"Bearer {CF_TOKEN}"}, timeout=20)
@@ -117,18 +137,86 @@ import store as STORE_MOD
 ST = STORE_MOD.Store(os.path.join(tempfile.gettempdir(), "kopi_historique.sqlite"), cf=lambda: (CF_ACCOUNT, CF_TOKEN))
 
 
+INSTANCE = os.environ.get("RENDER_INSTANCE_ID") or uuid.uuid4().hex
+
+
+def migrate_from_old():
+    """Mise à jour de Kopi : pendant quelques secondes, l'ancien serveur répond encore à l'adresse publique.
+    Le nouveau lui reprend les copies de scripts (faites et en cours) pour que rien ne soit perdu ni recommencé."""
+    base = (os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+    if not base:
+        return
+    s = requests.Session()
+    try:
+        if APP_PASSWORD:
+            s.post(base + "/login", data={"password": APP_PASSWORD}, timeout=8, allow_redirects=False)
+        r = s.get(base + "/api/history", timeout=8)
+        if r.headers.get("X-Kopi-Instance") == INSTANCE or r.status_code != 200:
+            return
+        rows = [x for x in (r.json().get("jobs") or []) if x.get("kind") == "scripts"
+                and time.time() - (x.get("updated") or x.get("created") or 0) < 5 * 86400][:15]
+    except Exception:
+        return
+    got = 0
+    for x in rows:
+        try:
+            if ST.job(x["id"]):
+                continue
+            texts = {}
+            t = s.get(f"{base}/api/history/{x['id']}/text", timeout=25)
+            if t.status_code == 200 and t.headers.get("X-Kopi-Instance") != INSTANCE:
+                for block in re.split(r"\n\n(?=Script \d+ — )", t.text):
+                    lines = block.split("\n", 2)
+                    if len(lines) == 3 and lines[1].startswith("http"):
+                        texts[lines[1].strip()] = (lines[0].split(" — ", 1)[-1], lines[2].strip())
+            items = []
+            if x["status"] == "running":
+                lj = s.get(f"{base}/api/job/{x['id']}", timeout=15)
+                if lj.status_code == 200 and lj.headers.get("X-Kopi-Instance") != INSTANCE:
+                    for it in lj.json().get("items") or []:
+                        tx = texts.get(it["url"])
+                        items.append({"n": it["n"], "url": it["url"], "title": it.get("title") or "",
+                                      "status": "done" if tx else "pending", "method": "", "msg": "",
+                                      "text": tx[1] if tx else ""})
+            if not items:
+                items = [{"n": n, "url": u, "title": v[0], "status": "done", "method": "", "msg": "", "text": v[1]}
+                         for n, (u, v) in enumerate(texts.items(), 1)]
+            if not items:
+                continue
+            job = {"id": x["id"], "platform": x.get("platform") or "youtube", "source_name": x.get("title") or "",
+                   "source": x.get("url") or "", "url": x.get("url") or "", "created": x.get("created") or time.time(),
+                   "items": items, "error": x.get("error") or ""}
+            ST.save_job(job, "scripts", "running" if x["status"] == "running" else
+                        ("done" if x["status"] == "done" else "error"), {})
+            ST.save_items(job)
+            got += 1
+            print(f"Mise à jour : copie « {job['source_name'][:50]} » reprise de l'ancien serveur "
+                  f"({sum(1 for i in items if i['status'] == 'done')}/{len(items)} scripts)", flush=True)
+        except Exception as e:
+            print(f"Mise à jour : reprise de {x.get('id')} impossible ({str(e)[:100]})", flush=True)
+    if got:
+        ST.flush()
+
+
+MODULE_READY = threading.Event()
+
+
 def _boot():
     """Au démarrage : Cloudflare, puis base de l'historique, puis reprise des copies interrompues."""
-    time.sleep(4)  # laisse le serveur finir de démarrer
+    MODULE_READY.wait(120)  # tout le code de Kopi doit être chargé avant de reprendre quoi que ce soit
     _cf_check()
     ST.connect(log=lambda m: print(m, flush=True))
+    try:
+        migrate_from_old()
+    except Exception as e:
+        print(f"Mise à jour : reprise impossible ({str(e)[:150]})", flush=True)
     try:
         resume_unfinished()
     except Exception as e:
         print(f"Historique : reprise impossible ({str(e)[:150]})", flush=True)
 
 
-WARP = {"proxy": "", "status": "off", "ready": threading.Event()}
+WARP = {"proxy": "", "http": "http://127.0.0.1:40001", "status": "off", "ready": threading.Event()}
 
 
 def start_warp():
@@ -155,7 +243,8 @@ def start_warp():
             return
         conf = os.path.join(d, "wireproxy.conf")
         with open(conf, "w") as f:
-            f.write(f"WGConfig = {os.path.join(d, 'wgcf-profile.conf')}\n\n[Socks5]\nBindAddress = 127.0.0.1:40000\n")
+            f.write(f"WGConfig = {os.path.join(d, 'wgcf-profile.conf')}\n\n[Socks5]\nBindAddress = 127.0.0.1:40000\n"
+                    "\n[http]\nBindAddress = 127.0.0.1:40001\n")
         WARP["conf"] = conf
         WARP["proc"] = subprocess.Popen(["wireproxy", "-c", conf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         px = "socks5://127.0.0.1:40000"
@@ -691,7 +780,7 @@ def free_memory():
 
 def transcribe_audio(platform, url, lang, tmp, info=None):
     media = []
-    if info and info.get("formats"):
+    if info and info.get("formats") and platform != "youtube":
         # on réutilise la lecture déjà faite : pas de 2e passage par le moteur JS de YouTube (gros consommateur de mémoire)
         try:
             opts = ydl_opts(platform, format="worstaudio[abr>=40]/worstaudio/bestaudio/worst[ext=mp4]/worst",
@@ -798,7 +887,45 @@ def bot_message():
     return "Tes cookies YouTube ont expiré : refais l'export et recolle-les."
 
 
+def vkey(url):
+    """Identité d'une vidéo, quelle que soit la forme du lien."""
+    u = url or ""
+    m = re.search(r"(?:v=|shorts/|live/|embed/|youtu\.be/)([A-Za-z0-9_-]{11})", u)
+    if m:
+        return "yt:" + m.group(1)
+    m = re.search(r"tiktok\.com/.*?/(?:video|photo)/(\d+)", u)
+    if m:
+        return "tt:" + m.group(1)
+    m = re.search(r"instagram\.com/(?:p|reel|reels|tv)/([\w-]+)", u)
+    if m:
+        return "ig:" + m.group(1)
+    return u.split("?")[0].rstrip("/")
+
+
+def mark_seq(job, item):
+    with LOCK:
+        job["seq"] = job.get("seq", 0) + 1
+        item["seq"] = job["seq"]
+
+
+def apply_known(job, known, how="déjà fait"):
+    """Marque comme faites les vidéos dont on a déjà le script (copie précédente, sauvegarde du téléphone/PC)."""
+    n = 0
+    for it in job["items"]:
+        if it["status"] in ("done", "working"):
+            continue
+        k = known.get(vkey(it["url"]))
+        if k and len(k[1]) >= 20:
+            it["title"] = it["title"] or k[0]
+            it["text"], it["status"], it["msg"], it["method"] = k[1], "done", "", how
+            mark_seq(job, it)
+            n += 1
+    return n
+
+
 def process_item(job, item):
+    if item["status"] == "done":   # déjà récupéré depuis la sauvegarde entre-temps
+        return
     P = item.get("platform") or ("tiktok" if "tiktok.com" in item["url"] else job["platform"])  # recherche mixte
     if job.get("blocked", 0) >= 3:  # YouTube bloque déjà : inutile d'insister
         item["status"], item["msg"] = "error", job["block_msg"]
@@ -814,6 +941,7 @@ def process_item(job, item):
             text, how = yt_transcript(item["url"], job["lang"])
             if text:
                 item["text"], item["status"], item["msg"], item["method"] = text, "done", "", how
+                mark_seq(job, item)
                 return
         with yt_dlp.YoutubeDL(ydl_opts(P, skip_download=True)) as y:
             info = y.extract_info(item["url"], download=False)
@@ -837,6 +965,7 @@ def process_item(job, item):
             item["status"], item["msg"] = "empty", "Aucune parole détectée"
         else:
             item["text"], item["status"], item["msg"] = text, "done", ""
+            mark_seq(job, item)
         if P == "youtube" and YT["status"] != "absent":
             YT["status"] = "ok"
     except Exception as e:
@@ -923,6 +1052,19 @@ def run_job(job):
         job["items"] = [{"n": i + 1, "url": v["url"], "title": v["title"], "status": "pending",
                          "msg": "", "method": "", "text": ""} | ({"platform": v["platform"]} if v.get("platform") else {})
                         for i, v in enumerate(vids)]
+        # 1) scripts déjà faits dans une copie précédente gardée par le serveur
+        try:
+            prev = ST.done_texts([it["url"] for it in job["items"]])
+            got = apply_known(job, {vkey(u): v for u, v in prev.items()})
+            if got:
+                print(f"[tâche {job['id']}] {got} scripts repris d'une copie précédente", flush=True)
+        except Exception as e:
+            print(f"[tâche {job['id']}] reprise serveur : {str(e)[:100]}", flush=True)
+        # 2) scripts gardés sur le téléphone/PC : la page les envoie dès qu'elle voit la liste
+        if job.get("await_known"):
+            job["step"] = "Kopi vérifie les scripts déjà faits…"
+            job["known_evt"].wait(15)
+            job["step"] = ""
         job["persist"] = True
         ST.save_job(job, "scripts", "running", job_params(job))
         ST.save_items(job)
@@ -988,7 +1130,10 @@ def resume_unfinished():
                 it["status"], it["msg"] = "pending", ""
             elif it["status"] == "error":
                 it["status"], it["msg"] = "pending", ""
-        job = {"id": r["id"], "platform": r["platform"], "source": r["source"], "url": r["url"],
+        for k, it in enumerate(items, 1):
+            if it["status"] == "done":
+                it["seq"] = k
+        job = {"id": r["id"], "platform": r["platform"], "source": r["source"], "url": r["url"], "seq": len(items),
                "limit": prm.get("limit", 0), "sort": prm.get("sort", "recent"), "lang": prm.get("lang", ""),
                "phase": "transcribing", "items": items, "source_name": r["title"] or r["source"], "error": "",
                "created": r["created"], "persist": True, "resumed": True, "from_audit": prm.get("from_audit")}
@@ -1066,7 +1211,8 @@ def start():
            "url": normalize_source(platform, raw, d.get("yt_tab")),
            "limit": max(0, min(limit, 1000)), "sort": "popular" if d.get("sort") == "popular" else "recent",
            "lang": (d.get("lang") or "").strip()[:5], "phase": "queued", "items": [],
-           "source_name": raw, "error": "", "created": time.time()}
+           "source_name": raw, "error": "", "created": time.time(),
+           "await_known": bool(d.get("has_cache")), "known_evt": threading.Event()}
     with LOCK:
         JOBS[job["id"]] = job
     threading.Thread(target=run_job, args=(job,), daemon=True).start()
@@ -1595,6 +1741,50 @@ def job_status(jid):
 def _written(j):
     chs = ((j.get("st") or {}).get("plan") or {}).get("chapitres") or []
     return sum(1 for c in chs if c.get("texte"))
+
+
+@app.post("/api/job/<jid>/known")
+def job_known(jid):
+    """La page envoie les scripts qu'elle a gardés (téléphone/PC) pour les vidéos de cette copie."""
+    if not authed():
+        return jsonify(error="Non connecté"), 401
+    j = JOBS.get(jid)
+    if not j:
+        return jsonify(error="Tâche introuvable"), 404
+    d = request.get_json(force=True, silent=True) or {}
+    known = {}
+    for x in (d.get("items") or [])[:3000]:
+        try:
+            k, t = str(x.get("k") or ""), str(x.get("text") or "")
+            if k and len(t) >= 20:
+                known[k] = (str(x.get("title") or "")[:300], t[:400000])
+        except AttributeError:
+            continue
+    got = apply_known(j, known) if j.get("items") else 0
+    if got:
+        print(f"[tâche {jid}] {got} scripts repris de la sauvegarde du téléphone/PC", flush=True)
+        if j.get("persist"):
+            ST.save_items(j)
+    if j.get("known_evt"):
+        j["known_evt"].set()
+    return jsonify(ok=True, applied=got)
+
+
+@app.get("/api/job/<jid>/texts")
+def job_texts(jid):
+    """Scripts terminés depuis le dernier appel : la page les garde sur le téléphone/PC (rien n'est perdu)."""
+    if not authed():
+        return jsonify(error="Non connecté"), 401
+    j = JOBS.get(jid)
+    if not j:
+        return jsonify(error="Tâche introuvable"), 404
+    try:
+        after = int(request.args.get("after") or 0)
+    except ValueError:
+        after = 0
+    rows = [i for i in j["items"] if i["status"] == "done" and i.get("seq", 0) > after][:25]
+    return jsonify(seq=max([after] + [i.get("seq", 0) for i in rows]),
+                   items=[{"k": vkey(i["url"]), "url": i["url"], "title": i["title"], "text": i["text"]} for i in rows])
 
 
 @app.get("/api/job/<jid>/text")
@@ -4290,7 +4480,9 @@ def job_progress(jid):
     its = j.get("items") or []
     cnt = {k: sum(1 for i in its if i["status"] == k) for k in ("done", "error", "empty", "working")}
     return jsonify(phase=j["phase"], error=j["error"], total=len(its), done=cnt["done"],
-                   failed=cnt["error"] + cnt["empty"], working=cnt["working"],
+                   failed=cnt["error"] + cnt["empty"], working=cnt["working"], seq=j.get("seq", 0),
+                   need_known=bool(j.get("await_known") and its and not j["known_evt"].is_set()),
+                   step=j.get("step", ""),
                    has_pdf=bool(j.get("pdf")), source_name=j.get("source_name"))
 
 
@@ -7318,6 +7510,12 @@ def cover_file(jid):
 
 
 @app.after_request
+def _instance_header(resp):
+    resp.headers["X-Kopi-Instance"] = INSTANCE
+    return resp
+
+
+@app.after_request
 def _mark_downloaded(resp):
     """Dès qu'un résultat est téléchargé, le serveur n'a plus besoin de rester éveillé pour lui."""
     try:
@@ -7331,13 +7529,203 @@ def _mark_downloaded(resp):
     return resp
 
 
+# ---------------------------------------------------------------- Extrait : une séquence d'une vidéo YouTube
+CUT_QUAL = {
+    "max": ("bv*+ba/b", "Meilleure qualité disponible"),
+    "1080": ("bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b", "1080p"),
+    "h264": ("bv*[vcodec^=avc1][height<=1080]+ba[acodec^=mp4a]/b[vcodec^=avc1]/bv*[height<=1080]+ba/b",
+             "1080p compatible partout (H.264)"),
+    "720": ("bv*[height<=720]+ba/b[height<=720]/bv*+ba/b", "720p"),
+}
+
+
+def parse_ts(v):
+    """« 5 » = 5 min · « 5:30 » = 5 min 30 s · « 1:05:30 » = 1 h 5 min 30 s · « 90s » = 90 secondes."""
+    v = str(v or "").strip().lower().replace(",", ".").replace(" ", "")
+    if not v:
+        return None
+    m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)(?:min|mn|m))?(?:(\d+(?:\.\d+)?)s?)?", v)
+    if ":" in v:
+        parts = v.split(":")
+        try:
+            nums = [float(x or 0) for x in parts]
+        except ValueError:
+            return None
+        t = 0.0
+        for x in nums:
+            t = t * 60 + x
+        return t
+    if re.fullmatch(r"\d+(?:\.\d+)?", v):
+        return float(v) * 60  # un nombre seul = des minutes
+    if re.fullmatch(r"\d+(?:\.\d+)?s(?:ec)?", v):
+        return float(re.match(r"[\d.]+", v).group())
+    if m and any(m.groups()):
+        h, mi, se = m.groups()
+        return int(h or 0) * 3600 + int(mi or 0) * 60 + float(se or 0)
+    return None
+
+
+def run_cut_probe(job):
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts("youtube", skip_download=True)) as y:
+            info = y.extract_info(job["url"], download=False)
+        fm = [f for f in info.get("formats") or [] if f.get("vcodec") not in (None, "none")]
+        job.update(title=info.get("title") or "Vidéo YouTube", duration=int(info.get("duration") or 0),
+                   channel=info.get("channel") or info.get("uploader") or "",
+                   vid=info.get("id") or "", max_h=max([f.get("height") or 0 for f in fm] or [0]),
+                   heights=sorted({f.get("height") for f in fm if f.get("height")}, reverse=True)[:8],
+                   phase="ready")
+        print(f"[extrait {job['id']}] « {job['title'][:60]} » {job['duration']} s, jusqu'à {job['max_h']}p", flush=True)
+    except Exception as e:
+        job["phase"], job["error"] = "error", ("YouTube refuse de donner cette vidéo pour l'instant. Réessaie dans "
+                                                "une minute." if "403" in str(e) or "Sign in" in str(e)
+                                                else "Lecture impossible : " + str(e)[:160])
+        print(f"[extrait {job['id']}] lecture impossible : {str(e)[:200]}", flush=True)
+
+
+def run_cut(job):
+    a, b, q = job["start"], job["end"], job["qual"]
+    d = tempfile.mkdtemp(dir=BASE, prefix="cut_")
+    job["dir"] = d
+    job["phase"], job["step"], job["pct"] = "downloading", "Kopi récupère la séquence en haute qualité…", 5
+
+    def hook(st):
+        try:
+            if st.get("status") == "downloading":
+                tot = st.get("total_bytes") or st.get("total_bytes_estimate") or 0
+                if tot:
+                    job["pct"] = max(job["pct"], min(90, int(st.get("downloaded_bytes", 0) * 90 / tot)))
+                job["mb"] = round((st.get("downloaded_bytes") or 0) / 1e6, 1)
+        except Exception:
+            pass
+
+    from yt_dlp.utils import download_range_func
+    routes = ([WARP["http"]] if WARP.get("http") and WARP.get("proxy") else []) + [""]
+    last = None
+    for proxy in routes:
+        for f in glob.glob(os.path.join(d, "*")):
+            os.remove(f)
+        o = ydl_opts("youtube", format=CUT_QUAL[q][0], outtmpl=os.path.join(d, "extrait.%(ext)s"),
+                     merge_output_format="mp4", download_ranges=download_range_func(None, [(a, b)]),
+                     progress_hooks=[hook], socket_timeout=40, retries=5, fragment_retries=5,
+                     concurrent_fragment_downloads=1)
+        o["proxy"] = proxy
+        try:
+            with yt_dlp.YoutubeDL(o) as y:
+                y.extract_info(job["url"], download=True)
+            outs = [p for p in glob.glob(os.path.join(d, "extrait.*")) if not p.endswith((".part", ".ytdl"))
+                    and os.path.getsize(p) > 20000]
+            if outs:
+                job["file"] = max(outs, key=os.path.getsize)
+                break
+            last = RuntimeError("YouTube n'a rien envoyé pour cette séquence.")
+        except Exception as e:
+            last = e
+            print(f"[extrait {job['id']}] essai {'tunnel' if proxy else 'direct'} : {str(e)[:200]}", flush=True)
+    if not job.get("file"):
+        job["phase"], job["error"] = "error", ("Impossible de récupérer la séquence : " + str(last)[:180])
+        return
+    try:  # infos réelles du fichier (définition, durée)
+        pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                             "stream=width,height,codec_name:format=duration", "-of", "json", job["file"]],
+                            capture_output=True, text=True, timeout=60)
+        js = json.loads(pr.stdout or "{}")
+        stv = (js.get("streams") or [{}])[0]
+        job["res"] = f"{stv.get('width')}×{stv.get('height')}" if stv.get("height") else ""
+        job["codec"] = stv.get("codec_name") or ""
+        job["real_dur"] = round(float((js.get("format") or {}).get("duration") or 0), 1)
+    except Exception:
+        pass
+    job["size_mb"] = round(os.path.getsize(job["file"]) / 1e6, 1)
+    job["phase"], job["pct"], job["step"], job["finished"] = "done", 100, "", time.time()
+    print(f"[extrait {job['id']}] prêt : {job.get('res')} {job.get('codec')} {job['size_mb']} Mo", flush=True)
+
+
+def _fmt_t(t):
+    t = int(round(t))
+    return (f"{t // 3600}h{t % 3600 // 60:02d}m{t % 60:02d}s" if t >= 3600 else f"{t // 60}m{t % 60:02d}s")
+
+
+@app.post("/api/cut")
+def cut_probe():
+    if not authed():
+        return jsonify(error="Non connecté"), 401
+    d = request.get_json(force=True, silent=True) or {}
+    url = (d.get("url") or "").strip()
+    m = re.search(r"(?:v=|shorts/|live/|embed/|youtu\.be/)([A-Za-z0-9_-]{11})", url)
+    if not m:
+        return jsonify(error="Colle le lien d'une vidéo YouTube (youtube.com/watch?v=… ou youtu.be/…)."), 400
+    jid = uuid.uuid4().hex[:12]
+    job = {"id": jid, "platform": "cut", "url": f"https://www.youtube.com/watch?v={m.group(1)}", "vid": m.group(1),
+           "phase": "analyzing", "error": "", "created": time.time(), "items": []}
+    with LOCK:
+        JOBS[jid] = job
+    threading.Thread(target=run_cut_probe, args=(job,), daemon=True).start()
+    return jsonify(job_id=jid, vid=m.group(1))
+
+
+@app.post("/api/cut/<jid>/go")
+def cut_go(jid):
+    if not authed():
+        return jsonify(error="Non connecté"), 401
+    j = JOBS.get(jid)
+    if not j or j.get("platform") != "cut":
+        return jsonify(error="Vidéo introuvable : recolle le lien."), 404
+    if j["phase"] in ("analyzing", "downloading"):
+        return jsonify(error="Patiente, Kopi est déjà en train de travailler sur cette vidéo."), 409
+    d = request.get_json(force=True, silent=True) or {}
+    a, b = parse_ts(d.get("start")), parse_ts(d.get("end"))
+    if a is None or b is None:
+        return jsonify(error="Écris le début et la fin, par exemple 5:00 et 10:00."), 400
+    dur = j.get("duration") or 0
+    if dur and b > dur + 1:
+        return jsonify(error=f"La vidéo ne dure que {_fmt_t(dur)} : la fin doit être avant."), 400
+    if b - a < 1:
+        return jsonify(error="La fin doit être après le début."), 400
+    q = d.get("qual") if d.get("qual") in CUT_QUAL else "max"
+    lim = 15 * 60 if q == "max" and (j.get("max_h") or 0) > 1080 else 45 * 60
+    if b - a > lim:
+        return jsonify(error=f"Séquence trop longue pour le serveur gratuit : {lim // 60} min maximum "
+                             f"{'en 4K/1440p (choisis 1080p pour plus long)' if lim == 900 else ''}."), 400
+    if j.get("dir"):
+        shutil.rmtree(j["dir"], ignore_errors=True)
+    j.update(start=a, end=b, qual=q, file="", error="", pct=0, res="", size_mb=0, downloaded=False)
+    threading.Thread(target=run_cut, args=(j,), daemon=True).start()
+    return jsonify(ok=True, start=a, end=b)
+
+
+@app.get("/api/cut/<jid>")
+def cut_status(jid):
+    if not authed():
+        return jsonify(error="Non connecté"), 401
+    j = JOBS.get(jid)
+    if not j or j.get("platform") != "cut":
+        return jsonify(error="Vidéo introuvable : recolle le lien."), 404
+    return jsonify({k: j.get(k) for k in ("phase", "error", "title", "duration", "channel", "vid", "max_h", "heights",
+                                         "start", "end", "qual", "pct", "step", "res", "codec", "size_mb",
+                                         "real_dur", "mb")})
+
+
+@app.get("/api/cut/<jid>/file")
+def cut_file(jid):
+    if not authed():
+        return "Non connecté", 401
+    j = JOBS.get(jid)
+    if not j or not j.get("file") or not os.path.exists(j["file"]):
+        return "Fichier introuvable : relance l'extrait.", 404
+    safe = re.sub(r'[\\/:*?"<>|]+', " ", j.get("title") or "extrait").strip()[:70] or "extrait"
+    name = f"{safe} ({_fmt_t(j['start'])}-{_fmt_t(j['end'])}){os.path.splitext(j['file'])[1]}"
+    return send_file(j["file"], as_attachment=request.args.get("play") != "1", download_name=name,
+                     conditional=True)
+
+
 def _keepalive():
     """Le plan gratuit de Render endort le serveur après ~15 min sans visite, même si un ebook est en cours.
     Tant qu'un ebook ou un kit tourne, le serveur se rend visite toutes les 4 minutes."""
     url = (os.environ.get("RENDER_EXTERNAL_URL") or "https://kopi-x5eh.onrender.com").rstrip("/") + "/ping"
     while True:
         time.sleep(240)
-        busy = any(j.get("platform") in ("ebook", "kit", "cover", "social", "media", "research", "audio", "clean", "thumb", "dub", "montage", "clip", "scripts", "youtube", "tiktok", "facebook", "audit") and j.get("phase") in ("queued", "transcribing", "listing", "analyzing", "rendering", "downloading", "working")
+        busy = any(j.get("platform") in ("ebook", "kit", "cover", "cut", "social", "media", "research", "audio", "clean", "thumb", "dub", "montage", "clip", "scripts", "youtube", "tiktok", "facebook", "audit") and j.get("phase") in ("queued", "transcribing", "listing", "analyzing", "rendering", "downloading", "working")
                    for j in list(JOBS.values())) or any(j.get("export_state") == "working" for j in list(JOBS.values()))
         # un résultat terminé mais pas encore téléchargé : on reste éveillé jusqu'à 6 h pour ne pas le perdre
         waiting = any(j.get("phase") == "done" and not j.get("downloaded") and j.get("finished")
@@ -7350,6 +7738,7 @@ def _keepalive():
 
 
 threading.Thread(target=_keepalive, daemon=True).start()
+MODULE_READY.set()
 
 
 if __name__ == "__main__":

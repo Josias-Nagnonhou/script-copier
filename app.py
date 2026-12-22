@@ -265,7 +265,7 @@ def start_warp():
         WARP["conf"] = conf
         WARP["proc"] = subprocess.Popen(["wireproxy", "-c", conf], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         px = "socks5://127.0.0.1:40000"
-        for _ in range(10):
+        for _ in range(20):
             time.sleep(3)
             try:
                 t = requests.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=15,
@@ -314,6 +314,7 @@ def warp_watchdog():
         if warp_alive():
             if not WARP["proxy"]:
                 WARP.update(proxy="socks5://127.0.0.1:40000", status="on")
+                print("WARP : tunnel actif ✓ (a fini par répondre)", flush=True)
             continue
         print("WARP : le tunnel ne répond plus → relance", flush=True)
         WARP["proxy"] = ""

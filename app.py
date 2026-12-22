@@ -369,8 +369,7 @@ def yt_selftest():
 
         def error(self, m):
             self.msgs.append(m)
-    variants = ([(True, None)] if COOKIES.get("YT_COOKIES") else []) + \
-        [(False, None), (False, ["android_vr"]), (False, ["tv", "tv_simply"])]
+    variants = [(True, None)] if COOKIES.get("YT_COOKIES") else [(False, None)]  # un seul essai : YouTube limite
     for cookies, clients in variants:
         lg = L()
         o = {"quiet": True, "skip_download": True, "ignore_no_formats_error": True, "logger": lg, "verbose": True}

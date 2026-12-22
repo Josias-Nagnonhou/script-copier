@@ -228,6 +228,15 @@ def start_warp():
             return
         d = os.path.join(tempfile.gettempdir(), "warp")
         os.makedirs(d, exist_ok=True)
+        acc = os.path.join(d, "wgcf-account.toml")
+        saved = os.environ.get("WARP_ACCOUNT", "").strip()
+        if saved and not os.path.exists(acc):  # compte WARP gardé dans Render : plus besoin de s'inscrire à chaque démarrage
+            try:
+                import base64 as _b
+                with open(acc, "wb") as f:
+                    f.write(_b.b64decode(saved))
+            except Exception:
+                pass
         for attempt in range(3):
             reg = None
             if not os.path.exists(os.path.join(d, "wgcf-account.toml")):
@@ -235,6 +244,11 @@ def start_warp():
                                      timeout=90)
             r = subprocess.run(["wgcf", "generate"], cwd=d, capture_output=True, text=True, timeout=90)
             if os.path.exists(os.path.join(d, "wgcf-profile.conf")):
+                if reg is not None and not saved:
+                    import base64 as _b
+                    with open(acc, "rb") as f:
+                        print("WARP : nouveau compte créé. À garder dans Render (variable WARP_ACCOUNT) : "
+                              + _b.b64encode(f.read()).decode(), flush=True)
                 break
             why = ((reg.stderr or reg.stdout or "") if reg else (r.stderr or "")).strip().replace("\n", " | ")
             print(f"WARP : inscription impossible (essai {attempt + 1}) {why[-220:]}", flush=True)
@@ -287,7 +301,9 @@ def warp_watchdog():
         time.sleep(240)
         if not WARP.get("conf"):
             # l'inscription Cloudflare a échoué au démarrage (refus passager) : on réessaie toutes les 4 min
-            if WARP.get("status") in ("erreur", "off") and not WARP.get("retrying"):
+            if WARP.get("status") in ("erreur", "off") and not WARP.get("retrying") \
+                    and time.time() - WARP.get("last_try", 0) > 1200:   # Cloudflare limite les inscriptions
+                WARP["last_try"] = time.time()
                 WARP["retrying"] = True
                 try:
                     print("WARP : nouvel essai d'inscription…", flush=True)

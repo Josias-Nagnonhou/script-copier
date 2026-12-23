@@ -7704,8 +7704,41 @@ def run_cut(job):
         except Exception:
             pass
 
+    # 1) méthode rapide : on ne télécharge que les morceaux de la séquence, en 4 connexions (MP4 de YouTube)
+    try:
+        import fastcut
+        t0 = time.time()
+        fs = {"max": "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba", "1080": "bv*[ext=mp4][height<=1080]+ba[ext=m4a]",
+              "h264": "bv*[vcodec^=avc1][height<=1080]+ba[ext=m4a]",
+              "720": "bv*[ext=mp4][height<=720]+ba[ext=m4a]"}[q]
+        o = ydl_opts("youtube", skip_download=True, format=fs)
+        o.pop("ignore_no_formats_error", None)
+        with yt_dlp.YoutubeDL(o) as y:
+            info = y.extract_info(job["url"], download=False)
+        rf = info.get("requested_formats") or []
+        vf = next((f for f in rf if f.get("vcodec") not in (None, "none")), None)
+        af = next((f for f in rf if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none")), None)
+        if not (vf and af and vf.get("ext") == "mp4" and af.get("ext") == "m4a"
+                and str(vf.get("protocol", "https")).startswith("http")):
+            raise RuntimeError(f"formats non MP4 ({vf and vf.get('ext')}/{af and af.get('ext')})")
+        job["step"] = f"Kopi télécharge la séquence en {vf.get('height') or ''}p…"
+        px = WARP["proxy"].replace("socks5://", "socks5h://") if WARP.get("proxy") else None
+
+        def prog(x, n):
+            job["pct"] = max(job.get("pct", 0), min(95, 5 + int(x * 90 / max(n, 1))))
+            job["mb"] = round(x / 1e6, 1)
+        out = os.path.join(d, "extrait.mp4")
+        fastcut.fast_cut(vf, af, a, b, out, proxy=px, progress=prog)
+        job["file"] = out
+        print(f"[extrait {job['id']}] méthode rapide : {round(time.time() - t0)} s", flush=True)
+    except Exception as e:
+        print(f"[extrait {job['id']}] méthode rapide impossible ({str(e)[:160]}) → méthode classique", flush=True)
+        for f in glob.glob(os.path.join(d, "*")):
+            os.remove(f)
     from yt_dlp.utils import download_range_func
     routes = ([WARP["http"]] if WARP.get("http") and WARP.get("proxy") else []) + [""]
+    if job.get("file"):
+        routes = []
     last = None
     for proxy in routes:
         for f in glob.glob(os.path.join(d, "*")):

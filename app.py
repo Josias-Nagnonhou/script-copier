@@ -358,10 +358,29 @@ def warp_watchdog():
             print(f"WARP : relance impossible ({str(e)[:100]})", flush=True)
 
 
+def cut_selftest():
+    """Test de l'Extrait rapide sur une vidéo très courte (journaux uniquement)."""
+    j = {"id": "test", "url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "start": 3.0, "end": 9.0,
+         "qual": "720", "pct": 0}
+    t0 = time.time()
+    try:
+        run_cut(j)
+        print(f"Test Extrait : {j['phase']} en {round(time.time() - t0)} s · {j.get('res')} {j.get('size_mb')} Mo "
+              f"{j.get('error') or ''}", flush=True)
+    finally:
+        if j.get("dir"):
+            shutil.rmtree(j["dir"], ignore_errors=True)
+
+
 def yt_selftest():
     """Diagnostic au démarrage : YouTube donne-t-il encore le son et les sous-titres à ce serveur ?"""
     WARP["ready"].wait(180)
     time.sleep(3)
+    if not os.environ.get("NO_CUT_TEST"):
+        try:
+            cut_selftest()
+        except Exception as e:
+            print(f"Test Extrait : échec {str(e)[:150]}", flush=True)
     try:
         t, _ = yt_transcript("https://www.youtube.com/watch?v=jNQXAC9IVRw")
         print(f"Test sous-titres directs YouTube : {len(t)} caractères « {t[:60]} »", flush=True)

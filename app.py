@@ -237,13 +237,28 @@ def start_warp():
                     f.write(_b.b64decode(saved))
             except Exception:
                 pass
+        prof_saved = os.environ.get("WARP_PROFILE", "").strip()
+        if prof_saved and saved:   # profil déjà connu : démarrage du tunnel en quelques secondes, sans appel à Cloudflare
+            try:
+                import base64 as _b
+                with open(os.path.join(d, "wgcf-profile.conf"), "wb") as f:
+                    f.write(_b.b64decode(prof_saved))
+            except Exception:
+                pass
         for attempt in range(3):
+            if os.path.exists(os.path.join(d, "wgcf-profile.conf")):
+                break
             reg = None
             if not os.path.exists(os.path.join(d, "wgcf-account.toml")):
                 reg = subprocess.run(["wgcf", "register", "--accept-tos"], cwd=d, capture_output=True, text=True,
                                      timeout=90)
             r = subprocess.run(["wgcf", "generate"], cwd=d, capture_output=True, text=True, timeout=90)
             if os.path.exists(os.path.join(d, "wgcf-profile.conf")):
+                if saved and not prof_saved:
+                    import base64 as _b
+                    with open(os.path.join(d, "wgcf-profile.conf"), "rb") as f:
+                        print("WARP : profil à garder dans Render (variable WARP_PROFILE) : "
+                              + _b.b64encode(f.read()).decode(), flush=True)
                 if reg is not None and not saved:
                     import base64 as _b
                     with open(acc, "rb") as f:
@@ -376,7 +391,7 @@ def yt_selftest():
         if WARP["proxy"]:
             o["proxy"] = WARP["proxy"]
         if cookies:
-            o["cookiefile"] = COOKIES["YT_COOKIES"]
+            o["cookiefile"] = private_cookies(COOKIES["YT_COOKIES"])
         if clients:
             o["extractor_args"] = {"youtube": {"player_client": clients}}
         print(f"Test YouTube variante : {'cookies' if cookies else 'sans cookies'} {clients or 'défaut'} "
@@ -561,6 +576,24 @@ class KopiYDL(_YDL):
 yt_dlp.YoutubeDL = KopiYDL
 
 
+def private_cookies(path):
+    """Copie des cookies pour chaque lecture : yt-dlp réécrit le fichier en fin de lecture, et deux lectures en même
+    temps l'abîmaient (« does not look like a Netscape format cookies file »), ce qui bloquait tout ensuite."""
+    d = os.path.join(tempfile.gettempdir(), "kopi_ck")
+    os.makedirs(d, exist_ok=True)
+    try:
+        now = time.time()
+        for f in os.listdir(d):   # ménage des vieilles copies
+            fp = os.path.join(d, f)
+            if now - os.path.getmtime(fp) > 3 * 3600:
+                os.remove(fp)
+    except OSError:
+        pass
+    dst = os.path.join(d, f"{os.path.basename(path)}.{uuid.uuid4().hex[:8]}")
+    shutil.copyfile(path, dst)
+    return dst
+
+
 def ydl_opts(platform, **extra):
     o = {"quiet": True, "no_warnings": True, "noprogress": True,
          "socket_timeout": 30, "retries": 3}
@@ -569,8 +602,8 @@ def ydl_opts(platform, **extra):
         o["ignore_no_formats_error"] = True
     ck = COOKIES.get({"youtube": "YT_COOKIES", "tiktok": "TT_COOKIES", "facebook": "FB_COOKIES",
                       "instagram": "IG_COOKIES"}.get(platform, ""))
-    if ck:
-        o["cookiefile"] = ck
+    if ck and os.path.exists(ck):
+        o["cookiefile"] = private_cookies(ck)
     if platform == "youtube":
         if not WARP["ready"].is_set():  # le serveur vient de démarrer : on attend le tunnel (YouTube bloque le direct)
             WARP["ready"].wait(120)
@@ -7644,12 +7677,14 @@ def run_cut_probe(job):
         job.update(title=info.get("title") or "Vidéo YouTube", duration=int(info.get("duration") or 0),
                    channel=info.get("channel") or info.get("uploader") or "",
                    vid=info.get("id") or "", max_h=max([f.get("height") or 0 for f in fm] or [0]),
-                   heights=sorted({f.get("height") for f in fm if f.get("height")}, reverse=True)[:8],
-                   phase="ready")
+                   heights=sorted({f.get("height") for f in fm if f.get("height")}, reverse=True)[:8], step="")
+        if job["phase"] == "analyzing":   # l'utilisateur a peut-être déjà lancé le téléchargement
+            job["phase"] = "ready"
         print(f"[extrait {job['id']}] « {job['title'][:60]} » {job['duration']} s, jusqu'à {job['max_h']}p", flush=True)
     except Exception as e:
-        job["phase"], job["error"] = "error", ("YouTube bloque le serveur de Kopi pour le moment. Réessaie dans "
-                                                "quelques minutes.")
+        if job["phase"] == "analyzing":
+            job["phase"], job["error"] = "error", ("YouTube bloque le serveur de Kopi pour le moment. Réessaie dans "
+                                                    "quelques minutes.")
         print(f"[extrait {job['id']}] lecture impossible : {str(e)[:200]}", flush=True)
 
 
@@ -7734,6 +7769,13 @@ def cut_probe():
     return jsonify(job_id=jid, vid=m.group(1))
 
 
+def d_dur(req):
+    try:
+        return int(float((req.get_json(force=True, silent=True) or {}).get("duration") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 @app.post("/api/cut/<jid>/go")
 def cut_go(jid):
     if not authed():
@@ -7741,8 +7783,10 @@ def cut_go(jid):
     j = JOBS.get(jid)
     if not j or j.get("platform") != "cut":
         return jsonify(error="Vidéo introuvable : recolle le lien."), 404
-    if j["phase"] in ("analyzing", "downloading"):
-        return jsonify(error="Patiente, Kopi est déjà en train de travailler sur cette vidéo."), 409
+    if j["phase"] == "downloading":
+        return jsonify(error="Patiente, Kopi est déjà en train de préparer une séquence de cette vidéo."), 409
+    if not j.get("duration") and d_dur(request):   # vidéo pas encore lue par Kopi : durée donnée par le lecteur
+        j["duration"] = d_dur(request)
     d = request.get_json(force=True, silent=True) or {}
     a, b = parse_ts(d.get("start")), parse_ts(d.get("end"))
     if a is None or b is None:

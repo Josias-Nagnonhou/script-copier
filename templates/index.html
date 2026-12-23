@@ -1440,7 +1440,7 @@ function ctParse(v){v=String(v||'').trim().toLowerCase().replace(',','.').replac
 function ctFmt(t){t=Math.max(0,Math.round(t));const h=Math.floor(t/3600),m=Math.floor(t%3600/60),s=t%60;return h?`${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`:`${m}:${String(s).padStart(2,'0')}`}
 function ctWords(t){t=Math.round(t);const h=Math.floor(t/3600),m=Math.floor(t%3600/60),s=t%60;return [h?h+' h':'',m?m+' min':'',(s||(!h&&!m))?s+' s':''].filter(Boolean).join(' ')}
 function ctCheck(){
-  const a=ctParse($('#ctA').value),b=ctParse($('#ctB').value),D=ctInfo.duration||0;let ok=true;
+  const a=ctParse($('#ctA').value),b=ctParse($('#ctB').value),D=ctInfo.duration||ctPlayerDur();let ok=true;
   for(const [v,el,raw] of [[a,'#ctAV',$('#ctA').value],[b,'#ctBV',$('#ctB').value]]){const e=$(el);e.classList.remove('bad');
     if(!raw.trim()){e.textContent='';ok=false;continue}
     if(v==null){e.textContent='Format non compris';e.classList.add('bad');ok=false;continue}
@@ -1459,6 +1459,7 @@ async function ctShowPlayer(vid){
   $('#ctPlayer').innerHTML=`<img src="https://i.ytimg.com/vi/${vid}/hqdefault.jpg" alt=""><div id="ctYT"></div>`;
   try{await ctLoadApi();if(window.YT&&YT.Player)ctYT=new YT.Player('ctYT',{videoId:vid,width:'100%',height:'100%',playerVars:{rel:0,modestbranding:1,playsinline:1}})}catch(e){ctYT=null}
 }
+function ctPlayerDur(){try{return ctYT&&ctYT.getDuration?Math.round(ctYT.getDuration()||0):0}catch(e){return 0}}
 function ctNow(which){let t=null;try{t=ctYT&&ctYT.getCurrentTime?ctYT.getCurrentTime():null}catch(e){}
   if(t==null){ctState('<div class="err">Le lecteur n\'est pas prêt : écris le temps à la main.</div>');return}
   $(which).value=ctFmt(t);ctCheck()}
@@ -1479,7 +1480,7 @@ async function ctTick(){
   if(d.phase!=='analyzing'){ob.classList.remove('busy');ob.textContent='Afficher la vidéo →'}
   if(d.title)$('#ctMeta').innerHTML=`<b>${esc(d.title)}</b>${d.channel?' · '+esc(d.channel):''}${d.duration?' · '+ctFmt(d.duration):''}${d.max_h?' · jusqu\'à '+(d.max_h>=2160?'4K':d.max_h+'p'):''}`;
   if(d.duration)$('#ctTot').textContent=' / '+ctFmt(d.duration);
-  if(d.phase==='analyzing'){ctState(esc(d.step||'Kopi lit la vidéo sur YouTube…')+'<br><small>Si le serveur vient de se réveiller, ça peut prendre jusqu\'à 2 minutes.</small>');return}
+  if(d.phase==='analyzing'){ctState((d.step?esc(d.step):'Kopi se connecte à YouTube…')+'<br><small>Pas besoin d\'attendre : choisis déjà le début et la fin, puis clique « Télécharger cette séquence ».</small>');return}
   if(d.phase==='error'){clearInterval(ctTimer);go.classList.remove('busy');go.textContent='Télécharger cette séquence →';ctState(`<div class="err">${esc(d.error||'Erreur')}</div>`);return}
   if(d.phase==='ready'){clearInterval(ctTimer);ctCheck();ctState('Vidéo prête. Choisis le début et la fin, puis clique « Télécharger cette séquence ».');return}
   if(d.phase==='downloading'){go.classList.add('busy');go.textContent='Kopi prépare ta séquence…';$('#ctBar').classList.add('live');$('#ctFill').style.width=(d.pct||5)+'%';
@@ -1492,7 +1493,7 @@ async function ctTick(){
 $('#ctGo').onclick=async()=>{
   if($('#ctGo').classList.contains('busy'))return;const ab=ctCheck();if(!ab){ctState('<div class="err">Écris un début et une fin valides (ex. 5:00 et 10:00).</div>');return}
   if(!ctJob){ctState('<div class="err">Colle d\'abord le lien et clique « Afficher la vidéo ».</div>');return}
-  try{const r=await fetch(`/api/cut/${ctJob}/go`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({start:$('#ctA').value,end:$('#ctB').value,qual:$('#ctQ').value})});
+  try{const r=await fetch(`/api/cut/${ctJob}/go`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({start:$('#ctA').value,end:$('#ctB').value,qual:$('#ctQ').value,duration:ctPlayerDur()})});
     const d=await r.json();if(!r.ok)throw new Error(d.error||'Erreur');$('#ctSave').setAttribute('aria-disabled','true');$('#ctSave').removeAttribute('href');ctWatch()}
   catch(e){ctState(`<div class="err">${esc(e.message)}</div>`)}
 };
